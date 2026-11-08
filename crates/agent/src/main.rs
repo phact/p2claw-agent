@@ -450,9 +450,9 @@ enum AppsCmd {
         /// URL becomes `http://127.0.0.1:<port>`.
         #[arg(long, required_unless_present = "socket", conflicts_with = "socket")]
         port: Option<u16>,
-        /// Unix socket the upstream listens on, instead of a port.
-        /// Implies `--private`: socket upstreams are only allowed for
-        /// private apps.
+        /// Unix socket the upstream listens on, instead of a port: a
+        /// path, or a `unix:///path` URL. Implies `--private`: socket
+        /// upstreams are only allowed for private apps.
         #[arg(long, value_name = "PATH", conflicts_with_all = ["public", "auth_oauth"])]
         socket: Option<std::path::PathBuf>,
         /// Emit the raw JSON the agent returned instead of the
@@ -2891,6 +2891,15 @@ mod tests {
         assert_eq!(rel, format!("unix:{}", expected.display()));
         assert!(cli_client::socket_upstream(std::path::Path::new("/tmp/my app.sock")).is_err());
         assert!(cli_client::socket_upstream(std::path::Path::new("/tmp/a#b.sock")).is_err());
+        for url in ["unix:/run/app.sock", "unix:///run/app.sock"] {
+            assert_eq!(
+                cli_client::socket_upstream(std::path::Path::new(url)).unwrap(),
+                "unix:/run/app.sock",
+                "{url}"
+            );
+        }
+        assert!(cli_client::socket_upstream(std::path::Path::new("unix:app.sock")).is_err());
+        assert!(cli_client::socket_upstream(std::path::Path::new("unix://host/app.sock")).is_err());
     }
 
     /// Helper: set the env var for the lifetime of the closure,

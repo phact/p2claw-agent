@@ -231,9 +231,23 @@ pub(crate) fn resolve_sock() -> Result<std::path::PathBuf, ClientError> {
 }
 
 /// `unix:` upstream for a socket path, made absolute against the
-/// current directory. The daemon reads the path back out of the URL
-/// verbatim, so characters a URL would percent-encode are refused.
+/// current directory. A `unix:/path` or `unix:///path` URL is taken as
+/// its path. The daemon reads the path back out of the URL verbatim,
+/// so characters a URL would percent-encode are refused.
 pub fn socket_upstream(path: &std::path::Path) -> Result<String, String> {
+    let given = path.to_string_lossy();
+    let path = match given.strip_prefix("unix:") {
+        Some(rest) => {
+            let rest = rest.strip_prefix("//").unwrap_or(rest);
+            if !rest.starts_with('/') {
+                return Err(format!(
+                    "{given}: a unix: URL needs an absolute path, like unix:///run/app.sock"
+                ));
+            }
+            std::path::Path::new(rest)
+        }
+        None => path,
+    };
     let abs = std::path::absolute(path)
         .map_err(|e| format!("cannot resolve socket path {}: {e}", path.display()))?;
     let s = abs
