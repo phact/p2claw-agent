@@ -605,8 +605,8 @@ enum AppsCmd {
     Unshare {
         /// Private app name.
         name: String,
-        /// Peer id (z-base-32) to remove. Omit to unshare from all
-        /// peers.
+        /// Peer id (z-base-32) or alias to remove; an alias is looked
+        /// up with coordination. Omit to unshare from all peers.
         #[arg(long = "with", value_name = "PEER")]
         with: Option<String>,
     },

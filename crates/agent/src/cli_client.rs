@@ -434,6 +434,17 @@ pub async fn cmd_peer(name: String, json: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// A `--with` value as the peer id shares are kept by: a peer id as
+/// given, an alias looked up with coordination.
+async fn share_peer_id(sock: &Path, with: String) -> Result<String, ExitCode> {
+    if p2claw_identity::PeerId::from_z32(&with).is_ok() {
+        return Ok(with);
+    }
+    let found = lookup_peer(sock, &with).await?;
+    println!("{with} is {}", found.peer_id);
+    Ok(found.peer_id)
+}
+
 pub async fn cmd_share(name: String, with: Vec<String>) -> ExitCode {
     let sock = match resolve_sock() {
         Ok(p) => p,
@@ -442,15 +453,8 @@ pub async fn cmd_share(name: String, with: Vec<String>) -> ExitCode {
     // Aliases become peer ids first: shares are kept by peer id.
     let mut peers = Vec::with_capacity(with.len());
     for w in with {
-        if p2claw_identity::PeerId::from_z32(&w).is_ok() {
-            peers.push(w);
-            continue;
-        }
-        match lookup_peer(&sock, &w).await {
-            Ok(found) => {
-                println!("{w} is {}", found.peer_id);
-                peers.push(found.peer_id);
-            }
+        match share_peer_id(&sock, w).await {
+            Ok(id) => peers.push(id),
             Err(code) => return code,
         }
     }
@@ -496,6 +500,14 @@ pub async fn cmd_unshare(name: String, with: Option<String>) -> ExitCode {
         Ok(p) => p,
         Err(e) => return fail(&e),
     };
+    let given = with.clone();
+    let with = match with {
+        Some(w) => match share_peer_id(&sock, w).await {
+            Ok(id) => Some(id),
+            Err(code) => return code,
+        },
+        None => None,
+    };
     let mut body = match fetch_shares(&sock).await {
         Ok(b) => b,
         Err(code) => return code,
@@ -510,6 +522,11 @@ pub async fn cmd_unshare(name: String, with: Option<String>) -> ExitCode {
             row.peers.retain(|p| p != peer);
             if row.peers.len() == before {
                 eprintln!("error: app `{name}` is not shared with {peer}");
+                if given.as_deref() != Some(peer.as_str()) {
+                    // The alias may point at another machine now than
+                    // when the share was made.
+                    eprintln!("  `p2claw apps shares` lists the peer ids it is shared with");
+                }
                 return ExitCode::from(2);
             }
         }
