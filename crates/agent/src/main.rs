@@ -1431,6 +1431,45 @@ fn init_tracing() {
         .try_init();
 }
 
+/// What the daemon's log file may take on disk before it's emptied.
+const LOG_FILE_MAX: u64 = 256 * 1024 * 1024;
+
+/// Under launchd the daemon's stdout is a file nothing rotates
+/// (`~/Library/Logs/p2claw.log`). Empty it when it passes
+/// [`LOG_FILE_MAX`], so a burst of logging can't fill the disk. A
+/// terminal, a pipe or the journal is left alone.
+#[cfg(unix)]
+fn cap_log_file() {
+    use std::os::fd::AsFd;
+    let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() else {
+        return;
+    };
+    let log = std::fs::File::from(fd);
+    if !log.metadata().is_ok_and(|m| m.is_file()) {
+        return;
+    }
+    std::thread::spawn(move || loop {
+        let _ = empty_if_over(&log, LOG_FILE_MAX);
+        std::thread::sleep(Duration::from_secs(5));
+    });
+}
+
+#[cfg(not(unix))]
+fn cap_log_file() {}
+
+/// Empty `file` if it takes more than `max` bytes on disk. Blocks, not
+/// length: a writer without O_APPEND keeps its offset, and the hole
+/// that leaves takes no room.
+#[cfg(unix)]
+fn empty_if_over(file: &std::fs::File, max: u64) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    if file.metadata()?.blocks() * 512 <= max {
+        return Ok(false);
+    }
+    file.set_len(0)?;
+    Ok(true)
+}
+
 async fn cmd_identity(paths: &config::Paths) -> ExitCode {
     let sk = match SigningKey::load_or_generate(&paths.identity_key()) {
         Ok(k) => k,
@@ -1535,6 +1574,7 @@ async fn cmd_run(
         }
     };
     info!(peer_id = %sk.peer_id(), "identity loaded");
+    cap_log_file();
 
     // One agent per identity. A second one would fight the first for
     // the coord connection and take over its local-API socket. Held
@@ -2786,6 +2826,19 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("p2claw").chain(args.iter().copied()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_file_over_its_cap_is_emptied() {
+        use std::io::Write as _;
+        let mut log = tempfile::tempfile().unwrap();
+        log.write_all(&vec![b'x'; 64 * 1024]).unwrap();
+        log.sync_all().unwrap();
+        assert!(!empty_if_over(&log, 1024 * 1024).unwrap());
+        assert_eq!(log.metadata().unwrap().len(), 64 * 1024);
+        assert!(empty_if_over(&log, 16 * 1024).unwrap());
+        assert_eq!(log.metadata().unwrap().len(), 0);
     }
 
     #[test]

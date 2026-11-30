@@ -30,6 +30,7 @@ use webrtc::api::APIBuilder;
 use webrtc::data::data_channel::{DataChannel as DetachedDataChannel, PollDataChannel};
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice::mdns::MulticastDnsMode;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -830,6 +831,12 @@ async fn build_peer_connection(
     let mut setting_engine = SettingEngine::default();
     setting_engine.detach_data_channels();
     ice_acceptance_waits(&mut setting_engine);
+    // No mDNS. webrtc-mdns never gives up on its socket: once the
+    // socket died (a network change), its receive loop logged the same
+    // error without a pause, 90 GB in half an hour. A browser's
+    // `.local` host candidate isn't resolved now; on a LAN the box
+    // learns that address from the browser's own checks (prflx).
+    setting_engine.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
 
     let api = APIBuilder::new()
         .with_setting_engine(setting_engine)
