@@ -19,6 +19,7 @@ use webrtc::peer_connection::RTCPeerConnection;
 const BIG: usize = 200 * 1024;
 
 async fn new_pc() -> Arc<RTCPeerConnection> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); // main does this in production
     let mut settings = SettingEngine::default();
     settings.detach_data_channels();
     let api = APIBuilder::new().with_setting_engine(settings).build();

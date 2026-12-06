@@ -564,7 +564,7 @@ mod tests {
     async fn end_to_end_accepts_valid_sni_and_dispatches() {
         // Install rustls's default crypto provider (ring) — required
         // by 0.23 before any ClientConfig / ServerConfig builds.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         // OS-assigned port so multiple test runs don't collide.
         let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -612,7 +612,7 @@ mod tests {
     /// two-step path to confirm the API works.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bind_then_serve_with_listener_round_trips() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let probe = TcpListener::bind(bind_addr).await.unwrap();
         let actual_bind = probe.local_addr().unwrap();
@@ -654,7 +654,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn end_to_end_rejects_bad_sni_without_dispatch() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
         let probe = TcpListener::bind(bind).await.unwrap();

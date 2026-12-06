@@ -558,7 +558,7 @@ mod tests {
         // The agent's resolved coord_url override must reach the
         // iroh-client opts; otherwise it derives `https://coord.<parent>/`,
         // which doesn't exist outside production DNS.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let ca = LocalCa::load_or_generate(dir.path()).unwrap();
 
@@ -584,7 +584,7 @@ mod tests {
 
     /// Construct a `PeerDialer` against a fresh on-disk `LocalCa`.
     fn fresh_dialer() -> (PeerDialer, tempfile::TempDir) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let ca = LocalCa::load_or_generate(dir.path()).unwrap();
         // Pass `None` so iroh-client's default coord-URL derivation

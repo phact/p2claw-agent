@@ -20,7 +20,10 @@ p2claw-translator = { path = "../translator" }
 base64 = "0.22"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-iroh = "1"
+iroh = { version = "1.6", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
+# Hybrid post-quantum key exchange (X25519MLKEM768) first on iroh's QUIC
+# handshakes; ring has no ML-KEM, so iroh runs on aws-lc-rs.
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

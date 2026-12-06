@@ -1686,6 +1686,7 @@ mod tests {
     /// through WebRTC + translator + handler.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn webrtc_loopback_signaling_to_translator() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); // main does this in production
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::time::Duration;
 
@@ -1970,6 +1971,7 @@ mod tests {
     /// session lifetime cap fired (150 s).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mid_bridge_end_from_coord_tears_session_down_promptly() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default(); // main does this in production
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::time::Duration;
 

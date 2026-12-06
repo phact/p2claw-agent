@@ -410,7 +410,7 @@ mod tests {
     use rustls::pki_types::ServerName;
 
     fn fresh_ca() -> (LocalCa, tempfile::TempDir) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let ca = LocalCa::load_or_generate(dir.path()).unwrap();
         (ca, dir)
@@ -462,7 +462,7 @@ mod tests {
 
     #[tokio::test]
     async fn second_load_reuses_persisted_root() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let first = LocalCa::load_or_generate(dir.path()).unwrap();
         let pem_first = first.root_cert_pem().to_string();

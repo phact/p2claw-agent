@@ -758,6 +758,9 @@ enum ServiceCmd {
 }
 
 fn main() -> ExitCode {
+    // ring and aws-lc-rs are both linked, so rustls can't pick a process default
+    // itself: aws-lc-rs, which has the hybrid post-quantum key exchange.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     init_tracing();
     let cli = Cli::parse();
     let cmd = cli.command;
