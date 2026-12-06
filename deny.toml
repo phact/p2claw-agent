@@ -51,3 +51,6 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# tungstenite with permessage-deflate (snapview/tungstenite-rs#561, mirrored), pinned by
+# rev in the workspace [patch.crates-io]; drop when it's released.
+allow-git = ["https://github.com/phact/tungstenite-rs"]

@@ -139,7 +139,10 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 qrcode = { version = "0.14", default-features = false }
 
 # Bridges visitor WebSocket sessions to the local upstream WebSocket server.
-tokio-tungstenite = "0.24"
+tokio-tungstenite = "0.30"
+# permessage-deflate toward clients (local_api's WebSocket proxy); see the
+# [patch.crates-io] note in the workspace Cargo.toml.
+tungstenite = { version = "0.30", default-features = false, features = ["deflate"] }
 
 # Inbox rendering: subject, text/html bodies and attachments out of the
 # stored RFC 5322 bytes.

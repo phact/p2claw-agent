@@ -27,6 +27,7 @@ use p2claw_translator::{
 use p2claw_wire::WsOpcode;
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, Message};
+use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tracing::{debug, info, warn};
 
 use crate::forwarder::Forwarder;
@@ -490,16 +491,12 @@ where
     S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin + Send,
 {
     while let Ok(Some(msg)) = conn.recv().await {
-        // `Vec::from(Bytes)` moves the buffer out when this is the
-        // only reference; tungstenite's Vec/String-based `Message`
-        // forces owned payloads, so avoid a second copy on top.
+        // tungstenite's payloads are `Bytes` too: no copy either way.
         let tg = match msg.opcode {
-            WsOpcode::Text => {
-                Message::Text(String::from_utf8(Vec::from(msg.payload)).unwrap_or_default())
-            }
-            WsOpcode::Binary => Message::Binary(Vec::from(msg.payload)),
-            WsOpcode::Ping => Message::Ping(Vec::from(msg.payload)),
-            WsOpcode::Pong => Message::Pong(Vec::from(msg.payload)),
+            WsOpcode::Text => Message::Text(Utf8Bytes::try_from(msg.payload).unwrap_or_default()),
+            WsOpcode::Binary => Message::Binary(msg.payload),
+            WsOpcode::Ping => Message::Ping(msg.payload),
+            WsOpcode::Pong => Message::Pong(msg.payload),
         };
         let mut sink = upstream.lock().await;
         if let Err(e) = sink.send(tg).await {
@@ -522,10 +519,7 @@ where
         let _ = sink
             .send(Message::Close(Some(CloseFrame {
                 code: CloseCode::from(code),
-                reason: std::str::from_utf8(&reason)
-                    .unwrap_or("")
-                    .to_string()
-                    .into(),
+                reason: Utf8Bytes::try_from(reason).unwrap_or_default(),
             })))
             .await;
     }
@@ -553,15 +547,15 @@ where
                 return ExitReason::UpstreamErrored;
             }
         };
-        // Owned payloads move straight into `Bytes` — no re-copy.
+        // Payloads move straight into `Bytes` — no re-copy.
         let wm = match msg {
-            Message::Text(s) => WsMessage::text(Bytes::from(s.into_bytes())),
-            Message::Binary(b) => WsMessage::binary(Bytes::from(b)),
-            Message::Ping(b) => WsMessage::ping(Bytes::from(b)),
-            Message::Pong(b) => WsMessage::pong(Bytes::from(b)),
+            Message::Text(s) => WsMessage::text(Bytes::from(s)),
+            Message::Binary(b) => WsMessage::binary(b),
+            Message::Ping(b) => WsMessage::ping(b),
+            Message::Pong(b) => WsMessage::pong(b),
             Message::Close(frame) => {
                 let (code, reason) = frame
-                    .map(|f| (u16::from(f.code), Bytes::from(f.reason.into_owned())))
+                    .map(|f| (u16::from(f.code), Bytes::from(f.reason)))
                     .unwrap_or((WS_CLOSE_NORMAL, Bytes::new()));
                 let _ = conn.close(code, reason).await;
                 return ExitReason::UpstreamClosed;

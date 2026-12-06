@@ -21,3 +21,10 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# WebSocket compression (permessage-deflate): upstream tungstenite has none.
+# snapview/tungstenite-rs#561, pinned to its head commit and mirrored on
+# phact/tungstenite-rs (branch pmd-561) so the pin outlives the PR branch.
+# Drop this when it's released.
+[patch.crates-io]
+tungstenite = { git = "https://github.com/phact/tungstenite-rs", rev = "37be859ccfc19c8417e7272b4fbb9189f3fdd531" }

@@ -1111,6 +1111,15 @@ async fn proxy_ws(
         );
     };
 
+    // Compression is agreed per hop: the caller's offer is answered here
+    // (below), not forwarded, since the bridge re-frames every message.
+    let deflate_offers: Vec<_> = req
+        .headers()
+        .get_all(hyper::header::SEC_WEBSOCKET_EXTENSIONS)
+        .iter()
+        .cloned()
+        .collect();
+
     let mut upgrade =
         p2claw_translator::ClientWsUpgrade::new(Bytes::from(target_path.into_bytes()));
     upgrade = upgrade.header(
@@ -1167,6 +1176,12 @@ async fn proxy_ws(
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(b"sec-websocket-protocol"))
         .and_then(|(_, v)| hyper::header::HeaderValue::from_bytes(v).ok());
+    // A client that offers permessage-deflate gets it: a large message
+    // (Rex's ~90 KB schema) then stays under a client's frame-size cap, as
+    // it does when the client talks to the app directly.
+    let (ws_config, deflate) = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .enable_deflate()
+        .accept_deflate_offers(&deflate_offers);
     let on_upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         match on_upgrade.await {
@@ -1175,7 +1190,7 @@ async fn proxy_ws(
                 let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
                     io,
                     tokio_tungstenite::tungstenite::protocol::Role::Server,
-                    None,
+                    Some(ws_config),
                 )
                 .await;
                 p2claw_agent::ws_forwarder::bridge_session(ws, ws_conn).await;
@@ -1196,6 +1211,9 @@ async fn proxy_ws(
         .header(hyper::header::SEC_WEBSOCKET_ACCEPT, accept);
     if let Some(protocol) = protocol {
         resp = resp.header(hyper::header::SEC_WEBSOCKET_PROTOCOL, protocol);
+    }
+    if let Some(deflate) = deflate {
+        resp = resp.header(hyper::header::SEC_WEBSOCKET_EXTENSIONS, deflate);
     }
     resp.body(full_body(Bytes::new()))
         .expect("static 101 response builds")
@@ -2807,6 +2825,206 @@ mod tests {
         .await;
     }
 
+    const PARENT: &str = "p2claw.com";
+    const REMOTE_ALIAS: &str = "blue-otter-7392";
+
+    /// Two boxes for `/v1/proxy`: the far one (`REMOTE_ALIAS`) serving
+    /// private route `mysvc` at `upstream` over iroh, a coord stub that
+    /// resolves it, and this box's local API on `sock`.
+    struct ProxyRig {
+        sock: std::path::PathBuf,
+        remote_shares: Shares,
+        caller_z32: String,
+        sd_tx: watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<Result<(), LocalApiError>>,
+        caller_endpoint: iroh::Endpoint,
+        remote_sd_tx: watch::Sender<bool>,
+        remote_handle:
+            tokio::task::JoinHandle<Result<(), p2claw_agent::iroh_listener::IrohListenerError>>,
+        _dirs: (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir),
+    }
+
+    impl ProxyRig {
+        async fn new(upstream: String) -> Self {
+            use iroh::endpoint::presets;
+            use iroh::{Endpoint, RelayMode, SecretKey};
+            use p2claw_agent::iroh_listener::{serve_endpoint_per_peer, P2CLAW_ALPN};
+            use p2claw_agent::routes::Visibility;
+
+            let remote_dir = tempfile::tempdir().unwrap();
+            let remote_routes = RouteTable::load_or_empty(remote_dir.path().join("routes.json"));
+            remote_routes
+                .upsert(RouteRecord {
+                    name: "mysvc".into(),
+                    upstream,
+                    visibility: Visibility::Private,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let remote_shares = Shares::load_or_empty(remote_dir.path().join("shares.json"));
+            let remote_forwarder = p2claw_agent::forwarder::Forwarder::new_with_shares(
+                remote_routes,
+                PARENT.into(),
+                None,
+                None,
+                Some(remote_shares.clone()),
+            );
+
+            let remote_seed = SigningKey::generate().seed();
+            let remote_sk = SecretKey::from_bytes(&remote_seed);
+            let remote_z32 = remote_sk.public().to_z32();
+            let remote_endpoint = Endpoint::builder(presets::Minimal)
+                .alpns(vec![P2CLAW_ALPN.to_vec()])
+                .relay_mode(RelayMode::Disabled)
+                .secret_key(remote_sk)
+                .bind()
+                .await
+                .expect("bind remote endpoint");
+            let remote_port = remote_endpoint
+                .bound_sockets()
+                .iter()
+                .find_map(|s| s.is_ipv4().then(|| s.port()))
+                .expect("ipv4 socket");
+            let (addrs_tx, _addrs_rx) = watch::channel(Vec::new());
+            let (remote_sd_tx, remote_sd_rx) = watch::channel(false);
+            let remote_handle = tokio::spawn({
+                let endpoint = remote_endpoint.clone();
+                async move {
+                    serve_endpoint_per_peer(
+                        endpoint,
+                        addrs_tx,
+                        remote_sd_rx,
+                        move |remote| {
+                            // As main does: WebSocket upgrades go to a WsForwarder.
+                            let peer = remote_forwarder.for_peer(remote.to_z32());
+                            let ws: Arc<dyn p2claw_translator::WsHandler> = Arc::new(
+                                p2claw_agent::ws_forwarder::WsForwarder::new(peer.clone()),
+                            );
+                            (peer, Some(ws))
+                        },
+                        None,
+                    )
+                    .await
+                }
+            });
+
+            // ---- Coord stub: /v1/connect resolves the far side --------
+            let coord = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let coord_url = format!("http://{}", coord.local_addr().unwrap());
+            use base64::Engine as _;
+            let coord_root = SigningKey::generate();
+            let remote_peer = p2claw_identity::PeerId::from_z32(&remote_z32).unwrap();
+            let binding_sig = p2claw_identity::sign_alias_binding(
+                &coord_root,
+                REMOTE_ALIAS,
+                &remote_peer,
+                1_700_000_000,
+            )
+            .unwrap();
+            let connect_body = serde_json::json!({
+                "peer_id": remote_z32,
+                "iroh_node_id": remote_z32,
+                "iroh_direct_addrs": [format!("127.0.0.1:{remote_port}")],
+                "alias": REMOTE_ALIAS,
+                "binding_sig_b64url": base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(binding_sig.to_bytes()),
+                "binding_issued_at": 1_700_000_000u64,
+            })
+            .to_string();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = coord.accept().await else {
+                        return;
+                    };
+                    let connect_body = connect_body.clone();
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(move |_req: Request<Incoming>| {
+                            let body = connect_body.clone();
+                            async move {
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                            .await;
+                    });
+                }
+            });
+
+            // ---- Near side (box A): local API + proxy cache -----------
+            let (api, _acker, _rtmp) = make_api();
+            let caller_identity = SigningKey::generate();
+            let caller_z32 = caller_identity.peer_id().to_z32();
+            let caller_endpoint = Endpoint::builder(presets::Minimal)
+                .alpns(vec![P2CLAW_ALPN.to_vec()])
+                .relay_mode(RelayMode::Disabled)
+                .secret_key(SecretKey::from_bytes(&caller_identity.seed()))
+                .bind()
+                .await
+                .expect("bind caller endpoint");
+            let opts = p2claw_iroh_client::ClientOptions {
+                parent_domain: PARENT.into(),
+                coord_url: Some(coord_url),
+                timeout: Duration::from_secs(5),
+                endpoint: Some(caller_endpoint.clone()),
+                relay_url: None,
+                coord_root: Some(coord_root.peer_id()),
+            };
+            let _ = api.peer_proxy.set(Arc::new(PeerClientCache::new(opts)));
+
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("agent.sock");
+            let (sd_tx, sd_rx) = watch::channel(false);
+            let api_cl = Arc::clone(&api);
+            let sock_cl = sock.clone();
+            let handle = tokio::spawn(async move { serve(&sock_cl, api_cl, sd_rx).await });
+            for _ in 0..40 {
+                if sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(sock.exists());
+
+            Self {
+                sock,
+                remote_shares,
+                caller_z32,
+                sd_tx,
+                handle,
+                caller_endpoint,
+                remote_sd_tx,
+                remote_handle,
+                _dirs: (remote_dir, _rtmp, dir),
+            }
+        }
+
+        /// Let the far side serve `mysvc` to this box.
+        async fn share(&self) {
+            self.remote_shares
+                .replace(vec![p2claw_agent::shares::ShareRecord {
+                    app: "mysvc".into(),
+                    peers: vec![self.caller_z32.clone()],
+                }])
+                .await
+                .unwrap();
+        }
+
+        async fn shutdown(self) {
+            let _ = self.sd_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.handle).await;
+            self.caller_endpoint.close().await;
+            let _ = self.remote_sd_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.remote_handle).await;
+        }
+    }
+
     /// `/v1/proxy` happy path against a real far-side box: two
     /// in-process iroh endpoints, an in-process coord `/v1/connect`
     /// stub, and a private route on the far side. The far side's
@@ -2815,14 +3033,6 @@ mod tests {
     /// caller's peer id injected.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn proxy_end_to_end_deny_then_allow() {
-        use iroh::endpoint::presets;
-        use iroh::{Endpoint, RelayMode, SecretKey};
-        use p2claw_agent::iroh_listener::{serve_endpoint_per_peer, P2CLAW_ALPN};
-        use p2claw_agent::routes::Visibility;
-
-        const PARENT: &str = "p2claw.com";
-        const REMOTE_ALIAS: &str = "blue-otter-7392";
-
         // ---- Far side (box B): echo upstream + private route ------
         let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_port = upstream.local_addr().unwrap().port();
@@ -2855,139 +3065,8 @@ mod tests {
             }
         });
 
-        let remote_dir = tempfile::tempdir().unwrap();
-        let remote_routes = RouteTable::load_or_empty(remote_dir.path().join("routes.json"));
-        remote_routes
-            .upsert(RouteRecord {
-                name: "mysvc".into(),
-                upstream: format!("http://127.0.0.1:{upstream_port}"),
-                visibility: Visibility::Private,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let remote_shares = Shares::load_or_empty(remote_dir.path().join("shares.json"));
-        let remote_forwarder = p2claw_agent::forwarder::Forwarder::new_with_shares(
-            remote_routes,
-            PARENT.into(),
-            None,
-            None,
-            Some(remote_shares.clone()),
-        );
-
-        let remote_seed = SigningKey::generate().seed();
-        let remote_sk = SecretKey::from_bytes(&remote_seed);
-        let remote_z32 = remote_sk.public().to_z32();
-        let remote_endpoint = Endpoint::builder(presets::Minimal)
-            .alpns(vec![P2CLAW_ALPN.to_vec()])
-            .relay_mode(RelayMode::Disabled)
-            .secret_key(remote_sk)
-            .bind()
-            .await
-            .expect("bind remote endpoint");
-        let remote_port = remote_endpoint
-            .bound_sockets()
-            .iter()
-            .find_map(|s| s.is_ipv4().then(|| s.port()))
-            .expect("ipv4 socket");
-        let (addrs_tx, _addrs_rx) = watch::channel(Vec::new());
-        let (remote_sd_tx, remote_sd_rx) = watch::channel(false);
-        let remote_handle = tokio::spawn({
-            let endpoint = remote_endpoint.clone();
-            async move {
-                serve_endpoint_per_peer(
-                    endpoint,
-                    addrs_tx,
-                    remote_sd_rx,
-                    move |remote| (remote_forwarder.for_peer(remote.to_z32()), None),
-                    None,
-                )
-                .await
-            }
-        });
-
-        // ---- Coord stub: /v1/connect resolves the far side --------
-        let coord = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let coord_url = format!("http://{}", coord.local_addr().unwrap());
-        use base64::Engine as _;
-        let coord_root = SigningKey::generate();
-        let remote_peer = p2claw_identity::PeerId::from_z32(&remote_z32).unwrap();
-        let binding_sig = p2claw_identity::sign_alias_binding(
-            &coord_root,
-            REMOTE_ALIAS,
-            &remote_peer,
-            1_700_000_000,
-        )
-        .unwrap();
-        let connect_body = serde_json::json!({
-            "peer_id": remote_z32,
-            "iroh_node_id": remote_z32,
-            "iroh_direct_addrs": [format!("127.0.0.1:{remote_port}")],
-            "alias": REMOTE_ALIAS,
-            "binding_sig_b64url": base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(binding_sig.to_bytes()),
-            "binding_issued_at": 1_700_000_000u64,
-        })
-        .to_string();
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = coord.accept().await else {
-                    return;
-                };
-                let connect_body = connect_body.clone();
-                tokio::spawn(async move {
-                    let svc = hyper::service::service_fn(move |_req: Request<Incoming>| {
-                        let body = connect_body.clone();
-                        async move {
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .header("content-type", "application/json")
-                                    .body(Full::new(Bytes::from(body)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
-
-        // ---- Near side (box A): local API + proxy cache -----------
-        let (api, _acker, _rtmp) = make_api();
-        let caller_identity = SigningKey::generate();
-        let caller_z32 = caller_identity.peer_id().to_z32();
-        let caller_endpoint = Endpoint::builder(presets::Minimal)
-            .alpns(vec![P2CLAW_ALPN.to_vec()])
-            .relay_mode(RelayMode::Disabled)
-            .secret_key(SecretKey::from_bytes(&caller_identity.seed()))
-            .bind()
-            .await
-            .expect("bind caller endpoint");
-        let opts = p2claw_iroh_client::ClientOptions {
-            parent_domain: PARENT.into(),
-            coord_url: Some(coord_url),
-            timeout: Duration::from_secs(5),
-            endpoint: Some(caller_endpoint.clone()),
-            relay_url: None,
-            coord_root: Some(coord_root.peer_id()),
-        };
-        let _ = api.peer_proxy.set(Arc::new(PeerClientCache::new(opts)));
-
-        let dir = tempfile::tempdir().unwrap();
-        let sock = dir.path().join("agent.sock");
-        let (sd_tx, sd_rx) = watch::channel(false);
-        let api_cl = Arc::clone(&api);
-        let sock_cl = sock.clone();
-        let handle = tokio::spawn(async move { serve(&sock_cl, api_cl, sd_rx).await });
-        for _ in 0..40 {
-            if sock.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(sock.exists());
+        let rig = ProxyRig::new(format!("http://127.0.0.1:{upstream_port}")).await;
+        let (sock, caller_z32) = (rig.sock.clone(), rig.caller_z32.clone());
 
         let proxy_req = format!(
             "GET /v1/proxy/{REMOTE_ALIAS}/mysvc/hello?x=1 HTTP/1.1\r\n\
@@ -3005,13 +3084,7 @@ mod tests {
         assert!(text.contains("no such app: mysvc"), "{text}");
 
         // 2. Share with the caller: same proxy call now round-trips.
-        remote_shares
-            .replace(vec![p2claw_agent::shares::ShareRecord {
-                app: "mysvc".into(),
-                peers: vec![caller_z32.clone()],
-            }])
-            .await
-            .unwrap();
+        rig.share().await;
         let text = http_over_uds(&sock, proxy_req.as_bytes()).await;
         assert!(text.contains("200 OK"), "proxy round-trip failed:\n{text}");
         assert!(
@@ -3027,11 +3100,86 @@ mod tests {
             "spoofed identity header must not survive:\n{text}"
         );
 
-        let _ = sd_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
-        caller_endpoint.close().await;
-        let _ = remote_sd_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(5), remote_handle).await;
+        rig.shutdown().await;
+    }
+
+    /// A WebSocket client through `/v1/proxy` that offers
+    /// permessage-deflate gets it on this hop. A 90 KB message from the
+    /// far side's app (Rex's schema is about that) then reaches a
+    /// client that caps frames at 64 KB, as Rex.app does, as one
+    /// compressed frame; without the offer the same frame is too big.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxy_ws_compresses_for_a_client_that_offers_deflate() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{
+            client::IntoClientRequest, protocol::WebSocketConfig, Error as WsError, Message,
+        };
+
+        let big: String = (0..3300)
+            .map(|i| format!("{{\"block\":{i},\"kind\":\"text\"}},"))
+            .collect();
+        assert!(big.len() > 90_000, "{}", big.len());
+
+        // Far side's app: sends `big` as soon as a client connects.
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let sent = big.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = upstream.accept().await {
+                let sent = sent.clone();
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let _ = ws.send(Message::text(sent)).await;
+                    while let Some(Ok(_)) = ws.next().await {}
+                });
+            }
+        });
+        let rig = ProxyRig::new(format!("http://127.0.0.1:{upstream_port}")).await;
+        rig.share().await;
+
+        async fn connect(
+            sock: &std::path::Path,
+            deflate: bool,
+        ) -> (
+            tokio_tungstenite::WebSocketStream<UnixStream>,
+            tokio_tungstenite::tungstenite::handshake::client::Response,
+        ) {
+            let req = format!("ws://localhost/v1/proxy/{REMOTE_ALIAS}/mysvc/")
+                .into_client_request()
+                .unwrap();
+            let mut config = WebSocketConfig::default().max_frame_size(Some(64 * 1024));
+            if deflate {
+                config = config.enable_deflate();
+            }
+            let stream = UnixStream::connect(sock).await.unwrap();
+            tokio_tungstenite::client_async_with_config(req, stream, Some(config))
+                .await
+                .expect("ws upgrade through /v1/proxy")
+        }
+
+        let (mut ws, resp) = connect(&rig.sock, true).await;
+        let agreed = resp
+            .headers()
+            .get("sec-websocket-extensions")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            agreed.starts_with("permessage-deflate"),
+            "agreed: {agreed:?}"
+        );
+        match ws.next().await {
+            Some(Ok(Message::Text(t))) => assert_eq!(t.as_str(), big),
+            other => panic!("expected the 90 KB message, got {other:?}"),
+        }
+
+        let (mut ws, resp) = connect(&rig.sock, false).await;
+        assert!(resp.headers().get("sec-websocket-extensions").is_none());
+        match ws.next().await {
+            Some(Err(WsError::Capacity(_))) => {}
+            other => panic!("expected the 64 KB frame cap to refuse it, got {other:?}"),
+        }
+
+        rig.shutdown().await;
     }
 
     /// FD-leak regression guard: drive N sequential requests through
