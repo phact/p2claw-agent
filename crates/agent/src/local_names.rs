@@ -11,7 +11,8 @@
 //! a local browser can aim requests at it. Two rules keep such pages
 //! out: the `Host` must be a `.localhost` name (an attacker's domain
 //! pointed at 127.0.0.1 is refused), and a request a browser marks as
-//! coming from another origin is refused.
+//! coming from another origin is refused unless it is the user
+//! following a link.
 
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -220,24 +221,32 @@ fn parse_host(host: &str) -> Option<Target> {
     })
 }
 
-/// Whether the request may be one a browser sent on behalf of another
-/// origin. Clients that send neither header (curl, native programs)
-/// pass.
-fn cross_origin(headers: &HeaderMap, host: &str) -> bool {
-    if let Some(site) = headers.get("sec-fetch-site") {
-        let same = site
-            .to_str()
-            .is_ok_and(|s| s.eq_ignore_ascii_case("same-origin") || s.eq_ignore_ascii_case("none"));
-        if !same {
+/// Whether a browser sent the request on behalf of another origin.
+/// Following a link to an app (a top-level navigation) is let
+/// through; framing it, fetching from it, posting a form to it and
+/// opening a WebSocket to it from another origin are not. Clients
+/// that send none of these headers (curl, native programs) pass.
+fn cross_origin(method: &hyper::Method, headers: &HeaderMap, host: &str) -> bool {
+    let is = |name: &str, want: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case(want))
+    };
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let own = format!("http://{host}");
+        if !origin.to_str().is_ok_and(|o| o.eq_ignore_ascii_case(&own)) {
             return true;
         }
     }
-    if let Some(origin) = headers.get(header::ORIGIN) {
-        let own = format!("http://{host}");
-        let same = origin.to_str().is_ok_and(|o| o.eq_ignore_ascii_case(&own));
-        if !same {
-            return true;
-        }
+    if headers.contains_key("sec-fetch-site")
+        && !is("sec-fetch-site", "same-origin")
+        && !is("sec-fetch-site", "none")
+    {
+        let navigation = (method == hyper::Method::GET || method == hyper::Method::HEAD)
+            && is("sec-fetch-mode", "navigate")
+            && is("sec-fetch-dest", "document");
+        return !navigation;
     }
     false
 }
@@ -253,6 +262,9 @@ fn refuse(status: StatusCode, msg: &str) -> Response<ApiBody> {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    // A refused upgrade would otherwise hold its connection open.
+    resp.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
     resp
 }
 
@@ -271,7 +283,7 @@ async fn handle(api: Arc<LocalApi>, mut req: Request<Incoming>) -> Response<ApiB
             "this port serves http://<app>-<alias>.localhost names only",
         );
     };
-    if cross_origin(req.headers(), &host) {
+    if cross_origin(req.method(), req.headers(), &host) {
         return refuse(
             StatusCode::FORBIDDEN,
             "requests from another origin are not accepted here",
@@ -518,48 +530,185 @@ mod tests {
     #[test]
     fn requests_a_browser_sends_for_another_origin_are_refused() {
         const HOST: &str = "rex-odd-moon-8639.localhost:2529";
-        // (Origin, Sec-Fetch-Site, refused)
-        let cases: [(Option<&str>, Option<&str>, bool); 14] = [
-            (None, None, false),
-            (None, Some("none"), false),
-            (None, Some("same-origin"), false),
-            (Some("http://rex-odd-moon-8639.localhost:2529"), None, false),
-            (
-                Some("http://rex-odd-moon-8639.localhost:2529"),
+        const OWN: &str = "http://rex-odd-moon-8639.localhost:2529";
+        struct Case {
+            method: &'static str,
+            origin: Option<&'static str>,
+            site: Option<&'static str>,
+            mode: Option<&'static str>,
+            dest: Option<&'static str>,
+            refused: bool,
+        }
+        let case = |method, origin, site, mode, dest, refused| Case {
+            method,
+            origin,
+            site,
+            mode,
+            dest,
+            refused,
+        };
+        let nav = (Some("navigate"), Some("document"));
+        let cases = [
+            // No browser headers: curl, native clients.
+            case("GET", None, None, None, None, false),
+            case("POST", None, None, None, None, false),
+            // The app's own page.
+            case("GET", None, Some("none"), nav.0, nav.1, false),
+            case(
+                "GET",
+                None,
                 Some("same-origin"),
+                Some("cors"),
+                Some("empty"),
                 false,
             ),
-            (Some("HTTP://REX-odd-moon-8639.localhost:2529"), None, false),
-            (None, Some("cross-site"), true),
-            (None, Some("same-site"), true),
-            (None, Some(""), true),
-            (Some("https://evil.example"), None, true),
-            (Some("null"), None, true),
-            // Another app on this port is another origin.
-            (
+            case(
+                "POST",
+                Some(OWN),
+                Some("same-origin"),
+                Some("cors"),
+                Some("empty"),
+                false,
+            ),
+            case("GET", Some(OWN), None, None, None, false),
+            case(
+                "GET",
+                Some("HTTP://REX-odd-moon-8639.localhost:2529"),
+                None,
+                None,
+                None,
+                false,
+            ),
+            // A link followed from another site, or another local app.
+            case("GET", None, Some("cross-site"), nav.0, nav.1, false),
+            case("GET", None, Some("same-site"), nav.0, nav.1, false),
+            case("HEAD", None, Some("cross-site"), nav.0, nav.1, false),
+            // Framed, embedded or fetched by another site.
+            case(
+                "GET",
+                None,
+                Some("cross-site"),
+                Some("navigate"),
+                Some("iframe"),
+                true,
+            ),
+            case(
+                "GET",
+                None,
+                Some("cross-site"),
+                Some("navigate"),
+                Some("embed"),
+                true,
+            ),
+            case(
+                "GET",
+                None,
+                Some("cross-site"),
+                Some("no-cors"),
+                Some("image"),
+                true,
+            ),
+            case(
+                "GET",
+                None,
+                Some("cross-site"),
+                Some("no-cors"),
+                Some("script"),
+                true,
+            ),
+            case(
+                "GET",
+                None,
+                Some("cross-site"),
+                Some("cors"),
+                Some("empty"),
+                true,
+            ),
+            case(
+                "GET",
+                None,
+                Some("same-site"),
+                Some("cors"),
+                Some("empty"),
+                true,
+            ),
+            case("GET", None, Some("cross-site"), None, None, true),
+            case("GET", None, Some(""), nav.0, Some("empty"), true),
+            // A form posted from another site: a navigation, but not a GET.
+            case("POST", None, Some("cross-site"), nav.0, nav.1, true),
+            case(
+                "POST",
+                Some("https://evil.example"),
+                Some("cross-site"),
+                nav.0,
+                nav.1,
+                true,
+            ),
+            // A foreign Origin is refused whatever else is claimed.
+            case("GET", Some("https://evil.example"), None, None, None, true),
+            case(
+                "GET",
+                Some("https://evil.example"),
+                Some("cross-site"),
+                nav.0,
+                nav.1,
+                true,
+            ),
+            case(
+                "GET",
+                Some("https://evil.example"),
+                Some("cross-site"),
+                Some("websocket"),
+                Some("websocket"),
+                true,
+            ),
+            case("GET", Some("null"), None, None, None, true),
+            case(
+                "GET",
                 Some("http://notes-odd-moon-8639.localhost:2529"),
+                None,
+                None,
                 None,
                 true,
             ),
-            (Some("http://rex-odd-moon-8639.localhost:9999"), None, true),
-            (
-                Some("http://rex-odd-moon-8639.localhost:2529"),
+            case(
+                "GET",
+                Some("http://rex-odd-moon-8639.localhost:9999"),
+                None,
+                None,
+                None,
+                true,
+            ),
+            case(
+                "GET",
+                Some(OWN),
                 Some("cross-site"),
+                Some("cors"),
+                Some("empty"),
                 true,
             ),
         ];
-        for (origin, site, refused) in cases {
+        for c in cases {
             let mut headers = HeaderMap::new();
-            if let Some(o) = origin {
-                headers.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
-            }
-            if let Some(s) = site {
-                headers.insert("sec-fetch-site", HeaderValue::from_str(s).unwrap());
-            }
+            let mut set = |name: &'static str, value: Option<&str>| {
+                if let Some(v) = value {
+                    headers.insert(name, HeaderValue::from_str(v).unwrap());
+                }
+            };
+            set("origin", c.origin);
+            set("sec-fetch-site", c.site);
+            set("sec-fetch-mode", c.mode);
+            set("sec-fetch-dest", c.dest);
+            let method: hyper::Method = c.method.parse().unwrap();
             assert_eq!(
-                cross_origin(&headers, HOST),
-                refused,
-                "origin={origin:?} site={site:?}"
+                cross_origin(&method, &headers, HOST),
+                c.refused,
+                "{} origin={:?} site={:?} mode={:?} dest={:?}",
+                c.method,
+                c.origin,
+                c.site,
+                c.mode,
+                c.dest
             );
         }
     }

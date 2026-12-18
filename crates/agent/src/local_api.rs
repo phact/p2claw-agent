@@ -3313,7 +3313,8 @@ mod tests {
 
     /// Requests a web page could cause are refused before anything is
     /// dialed: a `Host` that is not a `.localhost` name, and a request
-    /// a browser marks as coming from another origin.
+    /// a browser marks as coming from another origin, other than a
+    /// followed link.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn local_name_refuses_other_hosts_and_other_origins() {
         let (upstream_port, hits) = echo_upstream().await;
@@ -3334,6 +3335,13 @@ mod tests {
             (format!("Host: {host}\r\nSec-Fetch-Site: cross-site"), "403"),
             (
                 format!(
+                    "Host: {host}\r\nSec-Fetch-Site: cross-site\r\n\
+                     Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe"
+                ),
+                "403",
+            ),
+            (
+                format!(
                     "Host: {host}\r\nOrigin: http://other-{REMOTE_ALIAS}.localhost:{port}\r\n\
                      Sec-Fetch-Site: same-site"
                 ),
@@ -3351,24 +3359,30 @@ mod tests {
                 "{headers}:\n{text}"
             );
         }
-        // A cross-origin WebSocket handshake is refused the same way.
-        // (No `Connection: close` on an upgrade, so read the head only.)
-        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
-        s.write_all(
-            format!(
+        // A cross-origin WebSocket handshake is refused the same way,
+        // and the refusal closes the connection.
+        let text = http_over_tcp(
+            &addr,
+            &format!(
                 "GET /ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\
                  Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
                  Origin: https://evil.example\r\n\r\n"
-            )
-            .as_bytes(),
+            ),
         )
-        .await
-        .unwrap();
-        let mut head = [0u8; 12];
-        s.read_exact(&mut head).await.unwrap();
-        assert_eq!(&head, b"HTTP/1.1 403");
-        drop(s);
+        .await;
+        assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+        // A form posted from another site.
+        let text = http_over_tcp(
+            &addr,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.example\r\n\
+                 Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\n\
+                 Sec-Fetch-Dest: document\r\nContent-Length: 0\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(text.starts_with("HTTP/1.1 403"), "{text}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         // The same page's own requests pass.
@@ -3377,6 +3391,18 @@ mod tests {
             &format!(
                 "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
                  Sec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+
+        // So does a link to the app followed from another site.
+        let text = http_over_tcp(
+            &addr,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: cross-site\r\n\
+                 Sec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n\
+                 Connection: close\r\n\r\n"
             ),
         )
         .await;
