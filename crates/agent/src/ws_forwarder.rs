@@ -31,6 +31,7 @@ use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tracing::{debug, info, warn};
 
 use crate::forwarder::Forwarder;
+use crate::media::session::{SessionMedia, MEDIA_PATH};
 use crate::oauth::middleware as oauth_mw;
 use crate::oauth::IDENTITY_HEADER_PREFIX;
 use crate::routes::RouteRecord;
@@ -83,6 +84,7 @@ impl WsHandler for WsForwarder {
             match state.and_then(WsHandlerState::downcast::<UpstreamWs>) {
                 Some(UpstreamWs::Tcp(ws)) => bridge_session(ws, conn).await,
                 Some(UpstreamWs::Unix(ws)) => bridge_session(ws, conn).await,
+                Some(UpstreamWs::Media(session, route)) => session.serve(route, conn).await,
                 None => {
                     warn!("ws: accepted without an upstream socket");
                     let _ = conn
@@ -167,6 +169,14 @@ async fn decide_session(
                 };
             }
         };
+        if is_media_path(&path) {
+            // Between boxes media needs a leg over the box-to-box
+            // connection, which does not exist yet.
+            return WsUpgradeDecision::Reject {
+                status: 501,
+                headers: Vec::new(),
+            };
+        }
         let mut upstream_headers: Vec<(Bytes, Bytes)> = headers
             .iter()
             .filter(|(name, _)| !is_ws_hop_or_handshake_header(name) && !is_identity_header(name))
@@ -213,6 +223,10 @@ async fn decide_session(
         };
     }
 
+    if is_media_path(&auth_req.path) {
+        return media_socket(forwarder, &route);
+    }
+
     // Forward everything except hop-by-hop + WS-handshake headers the
     // dialer regenerates: native apps authenticate the socket with their
     // own header (bearer / vendor token), so an allowlist would break
@@ -230,6 +244,36 @@ async fn decide_session(
     dial_and_accept(&route, &auth_req.path, &upstream_headers).await
 }
 
+fn is_media_path(path: &[u8]) -> bool {
+    path.split(|b| *b == b'?').next() == Some(MEDIA_PATH.as_bytes())
+}
+
+/// Accepts the page's media socket on a visitor's session, for an app
+/// exposed with `--media`. It is never forwarded to the app.
+fn media_socket(forwarder: &Forwarder, route: &RouteRecord) -> WsUpgradeDecision {
+    let reject = |status| WsUpgradeDecision::Reject {
+        status,
+        headers: Vec::new(),
+    };
+    if !route.media {
+        debug!(app = %route.name, "ws: media socket for an app without --media");
+        return reject(403);
+    }
+    match forwarder.session_media() {
+        // Not a visitor's session (the edge tunnel, another box), or
+        // one opened before any app had `--media`: nothing to carry
+        // media on.
+        None => reject(501),
+        Some(session) => WsUpgradeDecision::Accept {
+            headers: Vec::new(),
+            state: Some(WsHandlerState::new(UpstreamWs::Media(
+                session.clone(),
+                route.name.clone(),
+            ))),
+        },
+    }
+}
+
 /// The dialed upstream, handed from `decide` to `run`. It's moved
 /// once, already boxed inside `WsHandlerState`, so the variants'
 /// size difference costs nothing.
@@ -241,6 +285,8 @@ enum UpstreamWs {
         >,
     ),
     Unix(tokio_tungstenite::WebSocketStream<tokio::net::UnixStream>),
+    /// Not an upstream: the page's media socket, answered here.
+    Media(Arc<SessionMedia>, String),
 }
 
 /// Dial the route's upstream and accept with the subprotocol it

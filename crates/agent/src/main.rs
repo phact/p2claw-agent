@@ -1875,7 +1875,8 @@ async fn cmd_run(
         Some(Arc::clone(&identity)),
         Some(shares.clone()),
     )
-    .with_edge_peers(edge_peers.clone());
+    .with_edge_peers(edge_peers.clone())
+    .with_media(api.media.clone());
 
     // ---------- Supervised auxiliary subtasks --------------------
     //
@@ -2497,6 +2498,7 @@ async fn cmd_run(
 
     let outcome = wait_for_exit(cc_handle, &mut supervisor).await;
 
+    api.media.close_all().await;
     let _ = sd_tx.send(true);
     supervisor.shutdown(Duration::from_secs(5)).await;
 

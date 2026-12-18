@@ -245,9 +245,77 @@ pub fn tagged(sdp: &str, tag: &Tag) -> String {
     }
 }
 
+/// An answer to an offer written by this box, for the app to relay
+/// back to the offering endpoint. Only the box reads it, by its tag:
+/// the two endpoints are joined inside the agent, so it describes
+/// what each kind does and no transport.
+pub fn answer(kinds: &[Option<Direction>; 2]) -> String {
+    let mut out = format!(
+        "v=0\r\no=- {} 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+        rand::random::<u32>()
+    );
+    let mids: Vec<String> = Kind::ALL
+        .iter()
+        .filter(|k| kinds[k.index()].is_some())
+        .enumerate()
+        .map(|(i, _)| i.to_string())
+        .collect();
+    out.push_str(&format!("a=group:BUNDLE {}\r\n", mids.join(" ")));
+    let mut mid = 0;
+    for kind in Kind::ALL {
+        let Some(direction) = kinds[kind.index()] else {
+            continue;
+        };
+        let (payload_type, codec) = match kind {
+            Kind::Audio => (111, "opus/48000/2"),
+            Kind::Video => (96, "VP8/90000"),
+        };
+        let direction = match (direction.send, direction.recv) {
+            (true, true) => "sendrecv",
+            (true, false) => "sendonly",
+            (false, true) => "recvonly",
+            (false, false) => "inactive",
+        };
+        out.push_str(&format!(
+            "m={} 9 UDP/TLS/RTP/SAVPF {payload_type}\r\nc=IN IP4 0.0.0.0\r\na=mid:{mid}\r\n\
+a={direction}\r\na=rtcp-mux\r\na=rtpmap:{payload_type} {codec}\r\n",
+            kind.as_str()
+        ));
+        mid += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_for_this_box_says_what_each_kind_does() {
+        let kinds = [
+            Some(Direction::SENDRECV),
+            Some(Direction {
+                send: false,
+                recv: true,
+            }),
+        ];
+        let tag = Tag {
+            peer_id: "ypeer".into(),
+            endpoint: "ep_1".into(),
+            secret: "ab".into(),
+        };
+        let d = Description::parse(&tagged(&answer(&kinds), &tag)).unwrap();
+        assert_eq!(d.tag, Some(tag));
+        assert_eq!(
+            d.media(Kind::Audio).unwrap().unwrap().direction,
+            Direction::SENDRECV
+        );
+        let video = d.media(Kind::Video).unwrap().unwrap();
+        assert_eq!((video.direction.send, video.direction.recv), (false, true));
+
+        let audio_only = Description::parse(&answer(&[Some(Direction::SENDRECV), None])).unwrap();
+        assert!(audio_only.media(Kind::Video).unwrap().is_none());
+    }
 
     const OFFER: &str = "v=0\r\n\
 o=- 1 2 IN IP4 127.0.0.1\r\n\

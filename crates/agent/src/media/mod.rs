@@ -13,6 +13,8 @@
 pub mod link;
 pub mod local_leg;
 pub mod sdp;
+pub mod session;
+pub mod track;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -32,6 +34,8 @@ use webrtc::rtp_transceiver::RTCPFeedback;
 use self::link::LinkConfig;
 use self::local_leg::{LocalLeg, Plan, SectionPlan};
 use self::sdp::{Description, Origin, SectionKind, Tag};
+use self::session::{Kinds, Record, SessionMedia};
+use webrtc::peer_connection::RTCPeerConnection;
 
 /// Endpoints one route may have at a time.
 pub const MAX_ENDPOINTS_PER_ROUTE: usize = 16;
@@ -54,6 +58,13 @@ impl Kind {
         match self {
             Kind::Audio => 0,
             Kind::Video => 1,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Audio => "audio",
+            Kind::Video => "video",
         }
     }
 
@@ -216,7 +227,7 @@ pub enum LegEvent {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct LegStats {
-    /// `local`.
+    /// `local` or `session`.
     pub leg: &'static str,
     pub state: String,
     pub packets_in: u64,
@@ -247,6 +258,10 @@ pub enum MediaError {
     BadSdp(String),
     #[error("not supported: {0}")]
     Unsupported(&'static str),
+    #[error("bad request: {0}")]
+    BadRequest(&'static str),
+    #[error("the description is not one this box is waiting for")]
+    Refused,
     #[error("no such endpoint")]
     NotFound,
     #[error("the endpoint's offer is already answered")]
@@ -276,7 +291,8 @@ pub struct Described {
 pub struct EndpointInfo {
     pub endpoint: String,
     pub route: String,
-    /// `pending` until the offer is answered, then `linked`.
+    /// `pending` until the offer is answered, then `linked`. A
+    /// session's endpoint is `open` until it is linked.
     pub state: &'static str,
     pub age_secs: u64,
     pub legs: Vec<LegStats>,
@@ -316,6 +332,10 @@ pub struct Media {
     peer_id: String,
     config: LinkConfig,
     endpoints: Arc<Endpoints>,
+    /// Descriptions session endpoints wrote and nobody has taken, by
+    /// the writing endpoint's id.
+    records: Arc<Mutex<HashMap<String, Record>>>,
+    sessions: Arc<Mutex<Vec<Weak<SessionMedia>>>>,
 }
 
 impl Media {
@@ -328,6 +348,86 @@ impl Media {
             peer_id,
             config,
             endpoints: Arc::new(Mutex::new(HashMap::new())),
+            records: Arc::default(),
+            sessions: Arc::default(),
+        }
+    }
+
+    pub fn peer_id(&self) -> &str {
+        &self.peer_id
+    }
+
+    pub(crate) fn config(&self) -> LinkConfig {
+        self.config
+    }
+
+    /// Media for a visitor's session, on the session's own peer
+    /// connection (built with [`session::configure`]).
+    pub fn session(&self, pc: Arc<RTCPeerConnection>) -> Arc<SessionMedia> {
+        let session = SessionMedia::new(self.clone(), pc);
+        let mut sessions = self.sessions.lock().expect("sessions lock");
+        sessions.retain(|s| s.strong_count() > 0);
+        sessions.push(Arc::downgrade(&session));
+        session
+    }
+
+    fn record(&self, endpoint: &str, record: Record) {
+        self.records
+            .lock()
+            .expect("records lock")
+            .insert(endpoint.to_owned(), record);
+    }
+
+    fn forget(&self, endpoint: &str) {
+        self.records.lock().expect("records lock").remove(endpoint);
+    }
+
+    /// Takes the offer a tag names, once: what its endpoint does with
+    /// each kind. Refused if there is none, it was taken, or the
+    /// secret is wrong.
+    fn take_offer(&self, tag: &Tag) -> Result<Kinds, MediaError> {
+        let mut records = self.records.lock().expect("records lock");
+        match records.get(&tag.endpoint) {
+            Some(Record::Offer { secret, .. }) if same(secret, &tag.secret) => {}
+            _ => return Err(MediaError::Refused),
+        }
+        match records.remove(&tag.endpoint) {
+            Some(Record::Offer { kinds, .. }) => Ok(kinds),
+            _ => Err(MediaError::Refused),
+        }
+    }
+
+    /// Takes the answer a tag names, once, if it answers `offerer`'s
+    /// offer: the answering endpoint's leg.
+    #[allow(clippy::type_complexity)]
+    fn take_answer(
+        &self,
+        tag: &Tag,
+        offerer: &str,
+    ) -> Result<
+        (
+            Arc<dyn Leg>,
+            mpsc::Receiver<LegEvent>,
+            mpsc::Sender<LegEvent>,
+            Box<dyn FnOnce() + Send>,
+        ),
+        MediaError,
+    > {
+        let mut records = self.records.lock().expect("records lock");
+        match records.get(&tag.endpoint) {
+            Some(Record::Answer { secret, to, .. })
+                if same(secret, &tag.secret) && to == offerer => {}
+            _ => return Err(MediaError::Refused),
+        }
+        match records.remove(&tag.endpoint) {
+            Some(Record::Answer {
+                leg,
+                events,
+                nudge,
+                linked,
+                ..
+            }) => Ok((leg, events, nudge, linked)),
+            _ => Err(MediaError::Refused),
         }
     }
 
@@ -505,6 +605,16 @@ impl Media {
     }
 
     pub async fn close_all(&self) {
+        let sessions: Vec<Arc<SessionMedia>> = self
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for session in sessions {
+            session.close().await;
+        }
         let ids: Vec<String> = self
             .endpoints
             .lock()
@@ -535,9 +645,23 @@ impl Media {
                 },
             })
             .collect();
+        drop(endpoints);
+        let sessions = self.sessions.lock().expect("sessions lock");
+        for session in sessions.iter().filter_map(Weak::upgrade) {
+            out.extend(session.info());
+        }
         out.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
         out
     }
+}
+
+/// Compares two secrets without stopping at the first difference.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
 }
 
 /// What the agent offers the second peer: the first peer's sections,

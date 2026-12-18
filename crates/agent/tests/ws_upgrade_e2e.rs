@@ -847,3 +847,130 @@ async fn ws_upgrade_rejects_with_502_when_the_upstream_refuses() {
         "got {err:?}"
     );
 }
+
+/// The media socket (`/_p2claw/media`) is answered by the agent, never
+/// by the app: accepted on a session that can carry media for an app
+/// exposed with `--media`, refused everywhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn media_socket_is_answered_by_the_agent_for_media_apps_on_sessions() {
+    use p2claw_agent::media::session;
+    use p2claw_agent::media::Media;
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let upstream_port = start_echo_upstream().await;
+    let dir = tempdir().unwrap();
+    let routes = RouteTable::load_or_empty(dir.path().join("routes.json"));
+    for (name, media) in [("call", true), (APP, false)] {
+        routes
+            .upsert(RouteRecord {
+                name: name.into(),
+                upstream: format!("http://127.0.0.1:{upstream_port}"),
+                media,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let media = Media::new("ytestpeer".into());
+    let plain = Forwarder::new(routes, PARENT_DOMAIN.into()).with_media(media.clone());
+    assert!(plain.any_media_route().await);
+
+    let pc = Arc::new(
+        session::configure(webrtc::api::APIBuilder::new())
+            .unwrap()
+            .build()
+            .new_peer_connection(Default::default())
+            .await
+            .unwrap(),
+    );
+    let on_session = plain.with_session_media(media.session(pc.clone()));
+
+    // Opens `path` on `app` over a connection served by `forwarder`.
+    async fn open(
+        forwarder: &Forwarder,
+        app: &str,
+        path: &'static str,
+    ) -> (
+        ClientConnection,
+        Result<p2claw_translator::WsConnection, p2claw_translator::TranslatorError>,
+    ) {
+        let ws_handler: Arc<dyn WsHandler> = Arc::new(WsForwarder::new(forwarder.clone()));
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let forwarder = forwarder.clone();
+        tokio::spawn(async move {
+            let opts = p2claw_translator::ServeOptions {
+                ws_handler: Some(ws_handler),
+                ..Default::default()
+            };
+            let _ = p2claw_translator::serve_with(server_io, forwarder, opts).await;
+        });
+        let client = ClientConnection::spawn(client_io);
+        let upgrade = ClientWsUpgrade::new(Bytes::from_static(path.as_bytes())).header(
+            Bytes::from_static(b"host"),
+            Bytes::from(format!("{app}-{ALIAS}.{PARENT_DOMAIN}")),
+        );
+        let ws = tokio::time::timeout(Duration::from_secs(10), client.open_websocket(upgrade))
+            .await
+            .expect("upgrade decided within 10s");
+        (client, ws)
+    }
+
+    // A connection with no session to carry media on (the edge tunnel,
+    // another box).
+    let (_c, refused) = open(&plain, "call", "/_p2claw/media").await;
+    let Err(err) = refused else {
+        panic!("accepted without a session");
+    };
+    let err = format!("{err:?}");
+    assert!(err.contains("501"), "{err}");
+    // An app without `--media`, even on a session.
+    let (_c, refused) = open(&on_session, APP, "/_p2claw/media").await;
+    let Err(err) = refused else {
+        panic!("accepted without --media");
+    };
+    let err = format!("{err:?}");
+    assert!(err.contains("403"), "{err}");
+
+    // Accepted: the agent itself answers, in its own protocol.
+    let (_c, ws) = open(&on_session, "call", "/_p2claw/media?v=1").await;
+    let ws = ws.expect("accepted");
+    ws.send(WsMessage::text(Bytes::from(
+        json!({ "t": "open", "id": 7, "endpoint": "one" }).to_string(),
+    )))
+    .await
+    .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), ws.recv())
+        .await
+        .expect("reply within 5s")
+        .unwrap()
+        .expect("frame");
+    let reply: serde_json::Value = serde_json::from_slice(&reply.payload).unwrap();
+    assert_eq!(reply, json!({ "t": "ok", "id": 7 }));
+    assert_eq!(media.list().len(), 1);
+
+    // The socket closing ends what it opened.
+    ws.close(1000, Bytes::from_static(b"")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !media.list().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("endpoints closed with the socket");
+
+    // Any other path on the same app still reaches the app.
+    let (_c, ws) = open(&on_session, "call", "/echo").await;
+    let ws = ws.expect("the app's own socket");
+    ws.send(WsMessage::text(Bytes::from_static(b"to the app")))
+        .await
+        .unwrap();
+    let echoed = tokio::time::timeout(Duration::from_secs(5), ws.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(echoed.payload, Bytes::from_static(b"to the app"));
+
+    let _ = pc.close().await;
+    std::mem::forget(dir);
+}

@@ -34,6 +34,8 @@ use tracing::{debug, warn};
 
 use p2claw_iroh_client::url::{P2clawHost, UrlParseError};
 
+use crate::media::session::SessionMedia;
+use crate::media::Media;
 use crate::oauth::{middleware as oauth_mw, OAuthValidator};
 use crate::remote_addr::{self, EdgePeers, Remote, RemoteSource};
 use crate::routes::{RouteRecord, RouteTable};
@@ -67,6 +69,9 @@ type Pool = LegacyClient<HttpConnector, BoxBody>;
 /// is invariant for a given `RouteRecord`.
 type PoolMap = Mutex<HashMap<String, Pool>>;
 
+/// Response header on every page of an app exposed with `--media`.
+pub const MEDIA_HEADER: &str = "p2claw-media";
+
 /// A [`p2claw_translator::Handler`] that resolves the app name from
 /// `Host`, looks up the route, and forwards. State lives behind an
 /// `Arc`, so cloning is cheap.
@@ -89,6 +94,11 @@ pub struct Forwarder {
     /// by every clone, so a set learned after a connection opened
     /// still applies to it.
     edge_peers: EdgePeers,
+    /// The box's media endpoints, when it carries media.
+    media: Option<Media>,
+    /// Media on this connection, when it is a visitor's session whose
+    /// peer connection was built able to carry it.
+    session_media: Option<Arc<SessionMedia>>,
 }
 
 struct ForwarderInner {
@@ -166,7 +176,39 @@ impl Forwarder {
             caller_peer: None,
             remote: None,
             edge_peers: EdgePeers::default(),
+            media: None,
+            session_media: None,
         }
+    }
+
+    /// Let apps exposed with `--media` use `media`. Call before
+    /// cloning the forwarder out to transports.
+    pub fn with_media(mut self, media: Media) -> Self {
+        self.media = Some(media);
+        self
+    }
+
+    pub fn media(&self) -> Option<&Media> {
+        self.media.as_ref()
+    }
+
+    /// Clone of this forwarder for a visitor's session that carries
+    /// media.
+    pub fn with_session_media(&self, session_media: Arc<SessionMedia>) -> Self {
+        Self {
+            session_media: Some(session_media),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn session_media(&self) -> Option<&Arc<SessionMedia>> {
+        self.session_media.as_ref()
+    }
+
+    /// Whether any app on the box may use media: sessions are then
+    /// built able to carry it.
+    pub async fn any_media_route(&self) -> bool {
+        self.inner.routes.list().await.iter().any(|r| r.media)
     }
 
     /// Use `edge_peers` (shared with the coord connection, which
@@ -321,10 +363,20 @@ impl Forwarder {
         self.set_forwarded_for(&mut req.headers);
 
         let this = self.clone();
+        let media = route.media;
         let resp = timeout(FORWARD_TIMEOUT, this.forward_http(route.clone(), req))
             .await
             .map_err(|_| ForwardError::Timeout)??;
-        Ok(resp)
+        Ok(if media {
+            // Tells whatever serves the page to give it the
+            // `RTCPeerConnection` stand-in.
+            resp.header(
+                Bytes::from_static(MEDIA_HEADER.as_bytes()),
+                Bytes::from_static(b"1"),
+            )
+        } else {
+            resp
+        })
     }
 
     async fn resolve_route(&self, parsed: &P2clawHost) -> Result<RouteRecord, ForwardError> {

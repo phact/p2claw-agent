@@ -396,7 +396,18 @@ async fn run_session(
 ) -> Result<SignalEndReason, SessionError> {
     info!(%session_id, "signal: session opening");
 
-    let pc = build_peer_connection(stun_url.as_deref()).await?;
+    // A peer connection can't be given media later, so it is built
+    // able to carry it whenever some app on the box may ask.
+    let media = match handler.media() {
+        Some(media) if handler.any_media_route().await => Some(media.clone()),
+        _ => None,
+    };
+    let pc = build_peer_connection(stun_url.as_deref(), media.is_some()).await?;
+    let session_media = media.map(|media| media.session(Arc::clone(&pc)));
+    let handler = match &session_media {
+        Some(session_media) => handler.with_session_media(Arc::clone(session_media)),
+        None => handler,
+    };
 
     let result = run_session_after_build(
         &pc,
@@ -419,6 +430,9 @@ async fn run_session(
     // path is preferable to a leaked socket on the unhappy one.
     if result.is_err() {
         break_with(&pc).await;
+    }
+    if let Some(session_media) = session_media {
+        session_media.close().await;
     }
     result
 }
@@ -827,6 +841,7 @@ fn ice_acceptance_waits(se: &mut SettingEngine) {
 /// translator::serve.
 async fn build_peer_connection(
     stun_url: Option<&str>,
+    media: bool,
 ) -> Result<Arc<RTCPeerConnection>, SessionError> {
     let mut setting_engine = SettingEngine::default();
     setting_engine.detach_data_channels();
@@ -838,9 +853,11 @@ async fn build_peer_connection(
     // learns that address from the browser's own checks (prflx).
     setting_engine.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
 
-    let api = APIBuilder::new()
-        .with_setting_engine(setting_engine)
-        .build();
+    let mut builder = APIBuilder::new().with_setting_engine(setting_engine);
+    if media {
+        builder = p2claw_agent::media::session::configure(builder)?;
+    }
+    let api = builder.build();
 
     let mut config = RTCConfiguration::default();
     if let Some(u) = stun_url {
@@ -1465,6 +1482,27 @@ mod tests {
     use super::*;
     use p2claw_agent::routes::RouteTable;
     use p2claw_identity::{verify_dtls_fp, PeerId};
+
+    /// A session built able to carry media still opens with nothing
+    /// but its data channel, so what the page verifies and answers at
+    /// connect is the same either way.
+    #[tokio::test]
+    async fn a_media_capable_session_first_offers_only_the_data_channel() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        for media in [false, true] {
+            let pc = build_peer_connection(None, media).await.unwrap();
+            pc.create_data_channel("p2claw", None).await.unwrap();
+            let offer = pc.create_offer(None).await.unwrap().sdp;
+            assert!(offer.contains("m=application"), "{offer}");
+            assert!(
+                !offer.contains("m=audio") && !offer.contains("m=video"),
+                "{offer}"
+            );
+            assert_eq!(offer.matches("\nm=").count(), 1, "{offer}");
+            extract_sha256_fingerprint(&offer).unwrap();
+            let _ = pc.close().await;
+        }
+    }
 
     /// Empty forwarder for tests. With no Host header on the request,
     /// the forwarder returns 400 "bad Host" — the shape the loopback

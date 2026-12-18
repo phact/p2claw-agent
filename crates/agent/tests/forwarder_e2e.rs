@@ -608,3 +608,47 @@ async fn forwarder_does_not_hang_on_upstream_killed_mid_stream() {
     let _ = shutdown_tx.send(());
     serve_handle.abort();
 }
+
+/// Responses of an app exposed with `--media` say so, which is how
+/// its pages get the `RTCPeerConnection` stand-in; others don't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_of_a_media_app_carry_the_media_header() {
+    let (upstream_port, shutdown_upstream) = spawn_echo_server().await;
+    let dir = tempdir().unwrap();
+    let routes = RouteTable::load_or_empty(dir.path().join("routes.json"));
+    for (name, media) in [("call", true), ("echo", false)] {
+        routes
+            .upsert(RouteRecord {
+                name: name.into(),
+                upstream: format!("http://127.0.0.1:{upstream_port}"),
+                media,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let forwarder = Forwarder::new(routes, PARENT_DOMAIN.into());
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let serve_handle = tokio::spawn(p2claw_translator::serve(server_io, forwarder));
+    let client = ClientConnection::spawn(client_io);
+
+    for (app, expected) in [("call", Some(&b"1"[..])), ("echo", None)] {
+        let req = ClientRequest::get(Bytes::from_static(b"/")).header(
+            Bytes::from_static(b"host"),
+            Bytes::from(format!("{app}-{ALIAS}.{PARENT_DOMAIN}")),
+        );
+        let resp = client.request(req).await.expect("client request");
+        assert_eq!(resp.status, 200);
+        let header = resp
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(b"p2claw-media"))
+            .map(|(_, value)| value.as_ref());
+        assert_eq!(header, expected, "{app}");
+        let _ = resp.body.collect().await;
+    }
+
+    drop(client);
+    let _ = shutdown_upstream.send(());
+    serve_handle.abort();
+}

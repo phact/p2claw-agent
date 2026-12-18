@@ -122,6 +122,8 @@ async fn describe_handler(api: &LocalApi, req: Request<Incoming>) -> Response<Ap
 fn media_error(e: MediaError) -> Response<ApiBody> {
     let (status, code) = match &e {
         MediaError::BadSdp(_) => (StatusCode::BAD_REQUEST, "bad_sdp"),
+        MediaError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+        MediaError::Refused => (StatusCode::FORBIDDEN, "refused"),
         MediaError::Unsupported(_) => (StatusCode::NOT_IMPLEMENTED, "not_supported"),
         MediaError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
         MediaError::AlreadyAnswered => (StatusCode::CONFLICT, "already_answered"),
