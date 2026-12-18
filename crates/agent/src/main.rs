@@ -525,6 +525,14 @@ enum AppsCmd {
         /// accident.
         #[arg(long, conflicts_with = "private")]
         public: bool,
+        /// Let the app use real-time audio and video (WebRTC) through
+        /// p2claw. Re-exposing without this flag keeps the app's
+        /// current setting.
+        #[arg(long)]
+        media: bool,
+        /// Stop letting the app use real-time audio and video.
+        #[arg(long, conflicts_with = "media")]
+        no_media: bool,
     },
     /// Use a private app another machine shared with you: serve it on
     /// a local port, forwarding HTTP and WebSocket traffic through the
@@ -880,6 +888,8 @@ async fn cmd_apps(cmd: AppsCmd) -> ExitCode {
             auth_oauth,
             private,
             public,
+            media,
+            no_media,
         } => {
             let auth = oauth_flag_to_auth(auth_oauth);
             let upstream = match (port, socket) {
@@ -894,7 +904,12 @@ async fn cmd_apps(cmd: AppsCmd) -> ExitCode {
                 (None, None) => unreachable!("clap requires --port or --socket"),
             };
             let private = private || upstream.starts_with("unix:");
-            cli_client::cmd_expose(name, upstream, json, !no_qr, auth, private, public).await
+            let media = match (media, no_media) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            };
+            cli_client::cmd_expose(name, upstream, json, !no_qr, auth, private, public, media).await
         }
         AppsCmd::Connect { target, listen } => connect::cmd_connect(target, listen).await,
         AppsCmd::Url { target } => cli_client::cmd_url(target).await,

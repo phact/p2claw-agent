@@ -33,6 +33,7 @@ pub mod shares;
 // The haiku-grammar parser lives in `p2claw-iroh-client::url`.
 // One canonical parser; one place to change.
 pub mod iroh_listener;
+pub mod media;
 pub mod routes;
 pub mod validate;
 pub mod ws_forwarder;

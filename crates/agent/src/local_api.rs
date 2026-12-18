@@ -43,6 +43,7 @@
 //!   Connect (`oauth_grants.rs`).
 
 mod email;
+mod media;
 mod oauth_grants;
 
 use std::convert::Infallible;
@@ -67,6 +68,7 @@ use crate::config;
 use crate::email_link::{EmailLink, EmailShared};
 use crate::route_announcer::{AnnounceWaitError, RouteAnnouncer};
 use crate::state_store::AgentState;
+use p2claw_agent::media::Media;
 use p2claw_agent::oauth_grants::OauthGrants;
 use p2claw_agent::peer_dialer::PeerClientCache;
 use p2claw_agent::routes::{RouteError, RouteRecord, RouteTable, Visibility};
@@ -191,6 +193,8 @@ pub struct LocalApi {
     /// Consent flows and stored grants; the coord session delivers
     /// callbacks into its flow table.
     pub oauth_grants: Arc<OauthGrants>,
+    /// Media endpoints of apps exposed with `--media`.
+    pub media: Media,
 }
 
 impl LocalApi {
@@ -213,7 +217,9 @@ impl LocalApi {
         email_link: EmailLink,
         oauth_grants: Arc<OauthGrants>,
     ) -> Self {
+        let media = Media::new(identity.peer_id().to_z32());
         Self {
+            media,
             identity,
             state: RwLock::new(state),
             routes,
@@ -426,6 +432,9 @@ async fn dispatch(api: Arc<LocalApi>, req: Request<Incoming>) -> Response<ApiBod
             }
             if path == "/v1/email" || path.starts_with("/v1/email/") {
                 return email::dispatch(&api, req, &method, &path).await;
+            }
+            if path == "/v1/media/endpoints" || path.starts_with("/v1/media/endpoints/") {
+                return media::dispatch(&api, req, &method, &path).await;
             }
             if path == "/v1/oauth-grants" || path.starts_with("/v1/oauth-grants/") {
                 return oauth_grants::dispatch(&api, req, &method, &path).await;
@@ -673,14 +682,22 @@ async fn register_route_handler(api: &LocalApi, req: Request<Incoming>) -> Respo
     // `set-auth` already preserves the class; this closes the same
     // hazard on the register path, for old CLIs (which never send the
     // field) and bare curl alike.
+    // `media` is tri-state the same way: absent keeps what the route
+    // has, so `set-auth` and older CLIs don't switch it off.
     #[derive(Default, serde::Deserialize)]
-    struct VisibilityProbe {
+    struct Probe {
         visibility: Option<Visibility>,
+        media: Option<bool>,
     }
-    let probe: VisibilityProbe = serde_json::from_slice(&body).unwrap_or_default();
-    if probe.visibility.is_none() {
+    let probe: Probe = serde_json::from_slice(&body).unwrap_or_default();
+    if probe.visibility.is_none() || probe.media.is_none() {
         if let Some(existing) = api.routes.get(&record.name).await {
-            record.visibility = existing.visibility;
+            if probe.visibility.is_none() {
+                record.visibility = existing.visibility;
+            }
+            if probe.media.is_none() {
+                record.media = existing.media;
+            }
         }
     }
 
@@ -4017,6 +4034,162 @@ attached note\r\n\
                     break;
                 }
             }
+        })
+        .await;
+    }
+
+    async fn media_route(api: &LocalApi, name: &str, media: bool) {
+        api.routes
+            .upsert(RouteRecord {
+                name: name.into(),
+                upstream: "http://127.0.0.1:8770".into(),
+                visibility: Visibility::Private,
+                media,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    /// An audio offer from an ordinary peer.
+    async fn native_offer() -> (Arc<webrtc::peer_connection::RTCPeerConnection>, String) {
+        use webrtc::api::media_engine::MediaEngine;
+        use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut engine = MediaEngine::default();
+        engine.register_default_codecs().unwrap();
+        let api = webrtc::api::APIBuilder::new()
+            .with_media_engine(engine)
+            .build();
+        let pc = Arc::new(api.new_peer_connection(Default::default()).await.unwrap());
+        pc.add_transceiver_from_kind(RTPCodecType::Audio, None)
+            .await
+            .unwrap();
+        let offer = pc.create_offer(None).await.unwrap();
+        pc.set_local_description(offer.clone()).await.unwrap();
+        (pc, offer.sdp)
+    }
+
+    /// A re-register that doesn't mention `media` keeps it; an
+    /// explicit `false` switches it off.
+    #[tokio::test]
+    async fn reregister_without_media_keeps_it() {
+        with_server(|sock, api| async move {
+            let register = |body: &'static str| {
+                let sock = sock.clone();
+                async move {
+                    let text = http_over_uds(&sock, &request("POST", "/v1/routes", Some(body))).await;
+                    assert!(text.contains("200 OK"), "{text}");
+                }
+            };
+            register(r#"{"name":"call","upstream":"http://127.0.0.1:8770","visibility":"private","media":true}"#).await;
+            assert!(api.routes.get("call").await.unwrap().media);
+
+            register(r#"{"name":"call","upstream":"http://127.0.0.1:8771"}"#).await;
+            let route = api.routes.get("call").await.unwrap();
+            assert!(route.media, "a bare re-register switched media off");
+            assert_eq!(route.upstream, "http://127.0.0.1:8771");
+
+            let text = http_over_uds(&sock, &request("GET", "/v1/routes", None)).await;
+            assert!(text.contains("\"media\":true"), "{text}");
+
+            register(r#"{"name":"call","upstream":"http://127.0.0.1:8771","media":false}"#).await;
+            assert!(!api.routes.get("call").await.unwrap().media);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn media_endpoints_are_only_for_routes_exposed_with_media() {
+        with_server(|sock, api| async move {
+            media_route(&api, "plain", false).await;
+            let (pc, offer) = native_offer().await;
+            let post = |route: &str| {
+                let body = serde_json::json!({ "route": route, "sdp": offer }).to_string();
+                request("POST", "/v1/media/endpoints", Some(&body))
+            };
+
+            let text = http_over_uds(&sock, &post("plain")).await;
+            assert!(text.contains("403 Forbidden"), "{text}");
+            assert_eq!(body_json(&text)["error"], "media_not_enabled");
+
+            let text = http_over_uds(&sock, &post("nosuch")).await;
+            assert!(text.contains("404 Not Found"), "{text}");
+
+            let text = http_over_uds(&sock, &request("GET", "/v1/media/endpoints", None)).await;
+            assert_eq!(body_json(&text)["endpoints"], serde_json::json!([]));
+            let _ = pc.close().await;
+        })
+        .await;
+    }
+
+    /// An offer for a media route comes back as the agent's own
+    /// tagged offer; the endpoint is listed and can be deleted.
+    #[tokio::test]
+    async fn media_endpoint_offer_list_and_delete() {
+        with_server(|sock, api| async move {
+            media_route(&api, "call", true).await;
+            let (pc, offer) = native_offer().await;
+
+            let body = serde_json::json!({ "route": "call", "type": "offer", "sdp": offer });
+            let text = http_over_uds(
+                &sock,
+                &request("POST", "/v1/media/endpoints", Some(&body.to_string())),
+            )
+            .await;
+            assert!(text.contains("200 OK"), "{text}");
+            let described = body_json(&text);
+            assert_eq!(described["type"], "offer");
+            let endpoint = described["endpoint"].as_str().unwrap().to_string();
+            let sdp = described["sdp"].as_str().unwrap();
+            let tag = format!("a=x-p2claw:{} {endpoint} ", api.identity.peer_id().to_z32());
+            assert!(
+                sdp.contains(&tag),
+                "the agent's offer is not tagged:\n{sdp}"
+            );
+            assert!(sdp.contains("m=audio"), "{sdp}");
+            assert!(
+                !sdp.contains("m=video"),
+                "only what the peer offered:\n{sdp}"
+            );
+
+            let text = http_over_uds(&sock, &request("GET", "/v1/media/endpoints", None)).await;
+            let listed = body_json(&text);
+            assert_eq!(listed["endpoints"][0]["endpoint"], endpoint.as_str());
+            assert_eq!(listed["endpoints"][0]["route"], "call");
+            assert_eq!(listed["endpoints"][0]["state"], "pending");
+
+            // Not an answer, a route that isn't one, a body that is neither.
+            for (body, status) in [
+                (
+                    serde_json::json!({ "endpoint": endpoint, "sdp": "v=0" }),
+                    "400 Bad Request",
+                ),
+                (
+                    serde_json::json!({ "endpoint": "ep_nope", "sdp": offer }),
+                    "404 Not Found",
+                ),
+                (serde_json::json!({ "sdp": offer }), "400 Bad Request"),
+                (
+                    serde_json::json!({ "route": "call", "endpoint": endpoint, "sdp": offer }),
+                    "400 Bad Request",
+                ),
+            ] {
+                let text = http_over_uds(
+                    &sock,
+                    &request("POST", "/v1/media/endpoints", Some(&body.to_string())),
+                )
+                .await;
+                assert!(text.contains(status), "{body}: {text}");
+            }
+
+            let path = format!("/v1/media/endpoints/{endpoint}");
+            let text = http_over_uds(&sock, &request("DELETE", &path, None)).await;
+            assert!(text.contains("204 No Content"), "{text}");
+            let text = http_over_uds(&sock, &request("DELETE", &path, None)).await;
+            assert!(text.contains("404 Not Found"), "{text}");
+            assert!(api.media.list().is_empty());
+            let _ = pc.close().await;
         })
         .await;
     }

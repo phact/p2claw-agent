@@ -55,6 +55,9 @@ struct RouteListEntry {
     /// field.
     #[serde(default = "default_visibility")]
     visibility: String,
+    /// Whether the app may use real-time media.
+    #[serde(default)]
+    media: bool,
 }
 
 fn default_visibility() -> String {
@@ -132,6 +135,10 @@ struct ExposeRequestBody<'a> {
     /// older agents parse the request unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     visibility: Option<&'a str>,
+    /// Omitted unless `--media` / `--no-media` was given: the agent
+    /// then keeps what the route has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media: Option<bool>,
 }
 
 /// Wire shape of `GET/PUT /v1/shares` (`local_api::SharesBody`).
@@ -269,6 +276,7 @@ pub fn socket_upstream(path: &std::path::Path) -> Result<String, String> {
 
 /// `p2claw apps expose <name>` → register a route, print the URL
 /// and an inline QR code (unless `--no-qr`).
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_expose(
     name: String,
     upstream: String,
@@ -277,6 +285,7 @@ pub async fn cmd_expose(
     auth: Vec<p2claw_control_proto::AuthMethod>,
     private: bool,
     public: bool,
+    media: Option<bool>,
 ) -> ExitCode {
     let sock = match resolve_sock() {
         Ok(p) => p,
@@ -299,6 +308,7 @@ pub async fn cmd_expose(
         upstream,
         auth,
         visibility,
+        media,
     }) {
         Ok(b) => Bytes::from(b),
         Err(e) => return fail(&ClientError::Json(e)),
@@ -659,6 +669,9 @@ pub async fn cmd_show(name: String, json: bool) -> ExitCode {
     }
     println!("name:       {}", entry.name);
     println!("visibility: {}", entry.visibility);
+    if entry.media {
+        println!("media:      on");
+    }
     match entry.upstream.strip_prefix("unix:") {
         Some(sock) => println!("upstream:   unix socket {sock}"),
         None => println!("upstream:   {}", entry.upstream),
@@ -725,6 +738,7 @@ pub async fn cmd_set_auth(name: String, auth: Vec<p2claw_control_proto::AuthMeth
         // Re-POSTing replaces the record; carry the class so a
         // private app doesn't silently flip public.
         visibility: is_private.then_some("private"),
+        media: None,
     }) {
         Ok(b) => Bytes::from(b),
         Err(e) => return fail(&ClientError::Json(e)),
@@ -1070,11 +1084,12 @@ fn render_table(routes: &[RouteListEntry]) {
             .map(format_age)
             .unwrap_or_else(|| "—".into());
         println!(
-            "{:<nw$}  {:<uw$}  {:<pw$}  {}",
+            "{:<nw$}  {:<uw$}  {:<pw$}  {}{}",
             r.name,
             url,
             r.upstream,
             age,
+            if r.media { "  media" } else { "" },
             nw = name_w,
             uw = url_w,
             pw = upstream_w,

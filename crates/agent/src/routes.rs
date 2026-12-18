@@ -115,6 +115,11 @@ pub struct RouteRecord {
     /// schema bump.
     #[serde(default)]
     pub visibility: Visibility,
+    /// Whether the app may use real-time media (`--media`). Absent
+    /// on-disk / on-wire means no, and it is only written when set, so
+    /// files without it read the same on agents that predate it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub media: bool,
     /// Lazily-parsed `upstream`, primed at load/registration so
     /// per-request callers never re-parse. Clones carry the primed
     /// value. Excluded from serde and equality.
@@ -129,6 +134,7 @@ impl PartialEq for RouteRecord {
             && self.registered_at == other.registered_at
             && self.auth == other.auth
             && self.visibility == other.visibility
+            && self.media == other.media
     }
 }
 
@@ -204,6 +210,8 @@ struct OnDiskRoute {
     /// existed → `public`.
     #[serde(default)]
     visibility: Visibility,
+    #[serde(default)]
+    media: bool,
 }
 
 impl OnDiskRoute {
@@ -225,6 +233,7 @@ impl OnDiskRoute {
             registered_at: self.registered_at,
             auth,
             visibility: self.visibility,
+            media: self.media,
             upstream_parsed: OnceLock::new(),
         }
     }
@@ -806,6 +815,33 @@ mod tests {
         let t = RouteTable::load_or_empty(path);
         let got = t.get("recipes").await.unwrap();
         assert_eq!(got.visibility, Visibility::Public);
+    }
+
+    /// `media` is written only when set and reads as off when absent.
+    #[tokio::test]
+    async fn media_flag_roundtrips_and_defaults_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routes.json");
+        let t = RouteTable::load_or_empty(path.clone());
+        t.upsert(RouteRecord {
+            media: true,
+            ..rec("call", "http://127.0.0.1:8770")
+        })
+        .await
+        .unwrap();
+        t.upsert(rec("recipes", "http://127.0.0.1:5173"))
+            .await
+            .unwrap();
+
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let rows = raw["routes"].as_array().unwrap();
+        let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap();
+        assert_eq!(row("call")["media"], true);
+        assert!(row("recipes").get("media").is_none());
+
+        let reloaded = RouteTable::load_or_empty(path);
+        assert!(reloaded.get("call").await.unwrap().media);
+        assert!(!reloaded.get("recipes").await.unwrap().media);
     }
 
     #[tokio::test]

@@ -113,6 +113,8 @@ time = { version = "0.3", default-features = false, features = ["std"] }
 # WebRTC server (incoming browser-visitor sessions): ICE + DTLS + SCTP
 # data channels in-tree.
 webrtc = "0.13"
+# `webrtc`'s local-track trait is an async trait (`media`).
+async-trait = "0.1"
 hex = "0.4"
 
 # Release version comparison for auto-upgrade (`auto_upgrade.rs`).
