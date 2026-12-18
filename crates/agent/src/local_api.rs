@@ -75,7 +75,7 @@ use p2claw_agent::validate::ValidateError;
 
 /// Response body type: boxed so plain JSON handlers (`Full`) and the
 /// streaming `/v1/proxy` forward can share one service signature.
-type ApiBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+pub(crate) type ApiBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
 /// Wrap a fixed byte payload as an [`ApiBody`].
 fn full_body(bytes: Bytes) -> ApiBody {
@@ -179,6 +179,9 @@ pub struct LocalApi {
     /// once the agent's iroh endpoint exists; before that the proxy
     /// answers 503.
     pub peer_proxy: Arc<std::sync::OnceLock<Arc<PeerClientCache>>>,
+    /// The named local port's state, set once it has started (or
+    /// failed to). Unset reads as off.
+    pub local_names: Arc<std::sync::OnceLock<crate::local_names::Status>>,
     /// Email settings and inbox, shared with the coord session that
     /// fills the inbox.
     pub email: EmailShared,
@@ -222,6 +225,7 @@ impl LocalApi {
             iroh_sessions,
             shares,
             peer_proxy,
+            local_names: Arc::new(std::sync::OnceLock::new()),
             email,
             email_link,
             oauth_grants,
@@ -506,6 +510,11 @@ async fn status_handler(api: &LocalApi) -> Response<ApiBody> {
             since_secs,
             last_ack_age_secs: api.announcer.last_ack_age_secs().await,
         },
+        local_names: api
+            .local_names
+            .get()
+            .cloned()
+            .unwrap_or_else(|| crate::local_names::Status::off("not started")),
     };
     json_response(StatusCode::OK, &body)
 }
@@ -983,7 +992,10 @@ fn is_ws_upgrade(headers: &hyper::HeaderMap) -> bool {
 /// route `{service}` on `{peer}` over iroh. Bodies stream both
 /// ways; WebSocket upgrades bridge through the translator's WS
 /// verb.
-async fn proxy_handler(api: &Arc<LocalApi>, req: Request<Incoming>) -> Response<ApiBody> {
+pub(crate) async fn proxy_handler(
+    api: &Arc<LocalApi>,
+    req: Request<Incoming>,
+) -> Response<ApiBody> {
     let path = req.uri().path().to_string();
     let rest = path.strip_prefix("/v1/proxy/").unwrap_or_default();
     let Some((peer, after_peer)) = rest.split_once('/') else {
@@ -1273,6 +1285,8 @@ struct StatusBody {
     alias: Option<String>,
     route_count: usize,
     coord: CoordStatus,
+    /// The port serving `http://<app>-<alias>.localhost:<port>/`.
+    local_names: crate::local_names::Status,
 }
 
 #[derive(Serialize)]
@@ -2832,6 +2846,7 @@ mod tests {
     /// private route `mysvc` at `upstream` over iroh, a coord stub that
     /// resolves it, and this box's local API on `sock`.
     struct ProxyRig {
+        api: Arc<LocalApi>,
         sock: std::path::PathBuf,
         remote_shares: Shares,
         caller_z32: String,
@@ -2993,6 +3008,7 @@ mod tests {
             assert!(sock.exists());
 
             Self {
+                api,
                 sock,
                 remote_shares,
                 caller_z32,
@@ -3180,6 +3196,326 @@ mod tests {
         }
 
         rig.shutdown().await;
+    }
+
+    /// One raw HTTP/1.1 exchange with the named local port.
+    async fn http_over_tcp(addr: &str, raw: &str) -> String {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(raw.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Echoes the request target, `Host` and every `x-p2claw-*` header,
+    /// counting requests.
+    async fn echo_upstream() -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = upstream.accept().await {
+                let counted = Arc::clone(&counted);
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        async move {
+                            let mut body = format!(
+                                "pq={}\nhost={}\n",
+                                req.uri().path_and_query().map(|p| p.as_str()).unwrap_or(""),
+                                req.headers()
+                                    .get("host")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                            );
+                            for (name, value) in req.headers() {
+                                if name.as_str().starts_with("x-p2claw-") {
+                                    body.push_str(&format!(
+                                        "hdr:{}={}\n",
+                                        name.as_str(),
+                                        value.to_str().unwrap_or("<bad>")
+                                    ));
+                                }
+                            }
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(body))))
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    /// The named local port in front of `api`, on a free port.
+    async fn local_names_port(api: &Arc<LocalApi>) -> (u16, watch::Sender<bool>) {
+        let (listeners, status) = crate::local_names::bind(0).await;
+        let (sd_tx, sd_rx) = watch::channel(false);
+        crate::local_names::spawn(listeners, Arc::clone(api), sd_rx);
+        (status.port.expect("bound"), sd_tx)
+    }
+
+    /// `http://<app>-<alias>.localhost:<port>/` reaches a private app
+    /// on another box once it is shared, on either loopback address,
+    /// and the far side sees the same request `/v1/proxy` would send.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_name_reaches_a_shared_private_app() {
+        let (upstream_port, hits) = echo_upstream().await;
+        let rig = ProxyRig::new(format!("http://127.0.0.1:{upstream_port}")).await;
+        let (port, _sd) = local_names_port(&rig.api).await;
+        let host = format!("mysvc-{REMOTE_ALIAS}.localhost:{port}");
+        let get = format!(
+            "GET /hello?x=1 HTTP/1.1\r\nHost: {host}\r\n\
+             X-P2claw-User: spoof@example.com\r\nConnection: close\r\n\r\n"
+        );
+        let v4 = format!("127.0.0.1:{port}");
+
+        // Not shared: the far side's unknown-app 404 comes through.
+        let text = http_over_tcp(&v4, &get).await;
+        assert!(text.starts_with("HTTP/1.1 404"), "{text}");
+        assert!(text.contains("no such app: mysvc"), "{text}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        rig.share().await;
+        let mut addrs = vec![v4.clone()];
+        if tokio::net::TcpStream::connect(("::1", port)).await.is_ok() {
+            addrs.push(format!("[::1]:{port}"));
+        }
+        for addr in &addrs {
+            let text = http_over_tcp(addr, &get).await;
+            assert!(text.starts_with("HTTP/1.1 200"), "{addr}:\n{text}");
+            assert!(text.contains("pq=/hello?x=1"), "{text}");
+            assert!(
+                text.contains(&format!("host=mysvc-{REMOTE_ALIAS}.{PARENT}")),
+                "the local Host must not travel:\n{text}"
+            );
+            assert!(
+                text.contains(&format!("hdr:x-p2claw-peer={}", rig.caller_z32)),
+                "{text}"
+            );
+            assert!(!text.contains("x-p2claw-user"), "{text}");
+        }
+
+        // A request body streams through.
+        let post = format!(
+            "POST /in HTTP/1.1\r\nHost: {host}\r\nContent-Length: 5\r\n\
+             Connection: close\r\n\r\nhello"
+        );
+        let text = http_over_tcp(&v4, &post).await;
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        assert!(text.contains("pq=/in"), "{text}");
+
+        rig.shutdown().await;
+    }
+
+    /// Requests a web page could cause are refused before anything is
+    /// dialed: a `Host` that is not a `.localhost` name, and a request
+    /// a browser marks as coming from another origin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_name_refuses_other_hosts_and_other_origins() {
+        let (upstream_port, hits) = echo_upstream().await;
+        let rig = ProxyRig::new(format!("http://127.0.0.1:{upstream_port}")).await;
+        rig.share().await;
+        let (port, _sd) = local_names_port(&rig.api).await;
+        let addr = format!("127.0.0.1:{port}");
+        let host = format!("mysvc-{REMOTE_ALIAS}.localhost:{port}");
+
+        let cases = [
+            (format!("Host: 127.0.0.1:{port}"), "421"),
+            ("Host: rebound.evil.example".to_string(), "421"),
+            (format!("Host: {REMOTE_ALIAS}.localhost:{port}"), "421"),
+            (
+                format!("Host: {host}\r\nOrigin: https://evil.example"),
+                "403",
+            ),
+            (format!("Host: {host}\r\nSec-Fetch-Site: cross-site"), "403"),
+            (
+                format!(
+                    "Host: {host}\r\nOrigin: http://other-{REMOTE_ALIAS}.localhost:{port}\r\n\
+                     Sec-Fetch-Site: same-site"
+                ),
+                "403",
+            ),
+        ];
+        for (headers, want) in cases {
+            let text = http_over_tcp(
+                &addr,
+                &format!("GET / HTTP/1.1\r\n{headers}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert!(
+                text.starts_with(&format!("HTTP/1.1 {want}")),
+                "{headers}:\n{text}"
+            );
+        }
+        // A cross-origin WebSocket handshake is refused the same way.
+        // (No `Connection: close` on an upgrade, so read the head only.)
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Origin: https://evil.example\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 403");
+        drop(s);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // The same page's own requests pass.
+        let text = http_over_tcp(
+            &addr,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\
+                 Sec-Fetch-Site: same-origin\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+
+        rig.shutdown().await;
+    }
+
+    /// A WebSocket by name keeps its subprotocol end to end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_name_carries_a_websocket_with_its_subprotocol() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{
+            client::IntoClientRequest,
+            handshake::server::{Request as WsRequest, Response as WsResponse},
+            Message,
+        };
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let pick = |req: &WsRequest, mut resp: WsResponse| {
+                        if let Some(p) = req.headers().get("sec-websocket-protocol") {
+                            resp.headers_mut()
+                                .insert("sec-websocket-protocol", p.clone());
+                        }
+                        Ok(resp)
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, pick).await else {
+                        return;
+                    };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if msg.is_text() || msg.is_binary() {
+                            let _ = ws.send(msg).await;
+                        }
+                    }
+                });
+            }
+        });
+        let rig = ProxyRig::new(format!("http://127.0.0.1:{upstream_port}")).await;
+        rig.share().await;
+        let (port, _sd) = local_names_port(&rig.api).await;
+
+        let mut req = format!("ws://mysvc-{REMOTE_ALIAS}.localhost:{port}/api/control")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("sec-websocket-protocol", "control.v1".parse().unwrap());
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let (mut ws, resp) = tokio_tungstenite::client_async(req, stream)
+            .await
+            .expect("websocket by local name");
+        assert_eq!(
+            resp.headers()
+                .get("sec-websocket-protocol")
+                .and_then(|v| v.to_str().ok()),
+            Some("control.v1")
+        );
+        ws.send(Message::text("ping")).await.unwrap();
+        match ws.next().await {
+            Some(Ok(Message::Text(t))) => assert_eq!(t.as_str(), "ping"),
+            other => panic!("expected the echo, got {other:?}"),
+        }
+        ws.send(Message::binary(vec![1u8, 2, 3])).await.unwrap();
+        match ws.next().await {
+            Some(Ok(Message::Binary(b))) => assert_eq!(&b[..], &[1, 2, 3]),
+            other => panic!("expected the binary echo, got {other:?}"),
+        }
+
+        rig.shutdown().await;
+    }
+
+    /// This box's own alias goes straight to the app's upstream:
+    /// nothing is dialed, identity headers are stripped, and the app
+    /// sees the address a visitor would use.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_name_serves_this_boxes_own_app() {
+        let (upstream_port, hits) = echo_upstream().await;
+        let (api, _acker, _tmp) = make_api();
+        api.routes
+            .upsert(RouteRecord {
+                name: "web".into(),
+                upstream: format!("http://127.0.0.1:{upstream_port}"),
+                visibility: p2claw_agent::routes::Visibility::Private,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (port, _sd) = local_names_port(&api).await;
+        let addr = format!("127.0.0.1:{port}");
+
+        let text = http_over_tcp(
+            &addr,
+            &format!(
+                "GET /page?a=b HTTP/1.1\r\nHost: web-y9abcdefghijk.localhost:{port}\r\n\
+                 X-P2claw-Email: spoof@example.com\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        assert!(text.contains("pq=/page?a=b"), "{text}");
+        assert!(text.contains("host=web-y9abcdefghijk.p2claw.com"), "{text}");
+        assert!(!text.contains("hdr:x-p2claw-"), "{text}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let text = http_over_tcp(
+            &addr,
+            &format!(
+                "GET / HTTP/1.1\r\nHost: nope-y9abcdefghijk.localhost:{port}\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(text.starts_with("HTTP/1.1 404"), "{text}");
+        assert!(text.contains("no such app: nope"), "{text}");
+    }
+
+    /// `GET /v1/status` reports the port, and "off" before it starts.
+    #[tokio::test]
+    async fn status_reports_the_local_names_port() {
+        with_server(|sock, api| async move {
+            let text = http_over_uds(&sock, &request("GET", "/v1/status", None)).await;
+            let v = body_json(&text);
+            assert_eq!(v["local_names"]["state"], "off", "{text}");
+
+            let (listeners, status) = crate::local_names::bind(0).await;
+            let port = status.port.unwrap();
+            let _ = api.local_names.set(status);
+            let text = http_over_uds(&sock, &request("GET", "/v1/status", None)).await;
+            let v = body_json(&text);
+            assert_eq!(v["local_names"]["state"], "listening", "{text}");
+            assert_eq!(v["local_names"]["port"], port, "{text}");
+            drop(listeners);
+        })
+        .await;
     }
 
     /// FD-leak regression guard: drive N sequential requests through

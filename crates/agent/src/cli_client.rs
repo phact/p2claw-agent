@@ -76,6 +76,9 @@ struct StatusResponse {
     alias: Option<String>,
     route_count: usize,
     coord: CoordStatusResponse,
+    /// Absent from agents that predate the named local port.
+    #[serde(default)]
+    local_names: Option<crate::local_names::Status>,
 }
 
 #[derive(Deserialize)]
@@ -815,7 +818,67 @@ pub async fn cmd_status(json: bool) -> ExitCode {
         s.coord.state,
         fmt_duration(s.coord.since_secs),
     );
+    if let Some(local) = &s.local_names {
+        println!("local:    {}", local_names_line(local));
+    }
     ExitCode::SUCCESS
+}
+
+fn local_names_line(local: &crate::local_names::Status) -> String {
+    match local.port {
+        Some(port) => format!("http://<app>-<alias>.localhost:{port}/"),
+        None => format!("off ({})", local.reason.as_deref().unwrap_or("not started")),
+    }
+}
+
+/// `p2claw apps url <alias>/<app>` → the app's address on the running
+/// agent's named local port.
+pub async fn cmd_url(target: String) -> ExitCode {
+    let (peer, app) = match crate::connect::parse_target(&target) {
+        Ok(t) => t,
+        Err(e) => return usage(&e),
+    };
+    if !p2claw_identity::alias_label::is_valid_alias_label(&peer) {
+        return usage(&format!(
+            "`{peer}` is a peer id; the address needs the machine's alias (`p2claw peer` looks one up)"
+        ));
+    }
+    let sock = match resolve_sock() {
+        Ok(p) => p,
+        Err(e) => return fail(&e),
+    };
+    let (status, bytes) = match uds_request(&sock, Method::GET, "/v1/status", None).await {
+        Ok(v) => v,
+        Err(e) => return fail(&e),
+    };
+    if status != StatusCode::OK {
+        print_server_error(status, &bytes);
+        return ExitCode::from(2);
+    }
+    let s: StatusResponse = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => return usage(&format!("agent returned unexpected JSON: {e}")),
+    };
+    match s.local_names {
+        Some(crate::local_names::Status {
+            port: Some(port), ..
+        }) => {
+            println!("{}", crate::local_names::url_for(&app, &peer, port));
+            ExitCode::SUCCESS
+        }
+        Some(local) => usage(&format!(
+            "the agent's local names port is off ({}); use `p2claw apps connect {target}`",
+            local.reason.as_deref().unwrap_or("not started")
+        )),
+        None => usage(&format!(
+            "the running agent has no local names port; upgrade it, or use `p2claw apps connect {target}`"
+        )),
+    }
+}
+
+fn usage(msg: &str) -> ExitCode {
+    eprintln!("error: {msg}");
+    ExitCode::from(2)
 }
 
 /// `p2claw sessions` → active visitor sessions over the local API.

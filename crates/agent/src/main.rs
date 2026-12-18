@@ -41,6 +41,7 @@ use p2claw_agent::iroh_listener;
 #[cfg(target_os = "linux")]
 mod linux_install;
 mod local_api;
+mod local_names;
 #[cfg(target_os = "macos")]
 mod macos_install;
 mod register;
@@ -528,6 +529,10 @@ enum AppsCmd {
     /// Use a private app another machine shared with you: serve it on
     /// a local port, forwarding HTTP and WebSocket traffic through the
     /// agent on this machine. Runs in the foreground until Ctrl-C.
+    ///
+    /// The running agent already serves every app shared with this
+    /// machine at `http://<app>-<alias>.localhost:<port>/`, with
+    /// nothing to keep running: see `p2claw apps url`.
     Connect {
         /// `<peer>/<app>`: the other machine's alias (or peer id) and the
         /// app name it shared.
@@ -535,6 +540,16 @@ enum AppsCmd {
         /// Local address to listen on. Port 0 picks a free port.
         #[arg(long, default_value = "127.0.0.1:0")]
         listen: std::net::SocketAddr,
+    },
+    /// Print the local address of an app on another machine (or this
+    /// one): `http://<app>-<alias>.localhost:<port>/`, served by the
+    /// running agent on this machine's loopback addresses. It works
+    /// for private apps shared with this machine and needs no
+    /// `apps connect`. The port is 2529 unless the agent was started
+    /// with `P2CLAW_LOCAL_PORT`.
+    Url {
+        /// `<alias>/<app>`: the machine's alias and the app's name.
+        target: String,
     },
     /// Print the route's current state, including its auth method
     /// list. Useful for confirming a `set-auth` took effect or
@@ -882,6 +897,7 @@ async fn cmd_apps(cmd: AppsCmd) -> ExitCode {
             cli_client::cmd_expose(name, upstream, json, !no_qr, auth, private, public).await
         }
         AppsCmd::Connect { target, listen } => connect::cmd_connect(target, listen).await,
+        AppsCmd::Url { target } => cli_client::cmd_url(target).await,
         AppsCmd::Show { name, json } => cli_client::cmd_show(name, json).await,
         AppsCmd::SetAuth { name, auth_oauth } => {
             let auth = oauth_flag_to_auth(auth_oauth);
@@ -1856,6 +1872,9 @@ async fn cmd_run(
     // and runs in its own JoinHandle (below) — its terminal outcome
     // drives the agent's exit code.
     let mut supervisor = supervisor::Supervisor::new();
+    let _ = api
+        .local_names
+        .set(local_names::start(Arc::clone(&api), sd_rx.clone()).await);
     {
         let api = Arc::clone(&api);
         let sock = paths.agent_sock();
