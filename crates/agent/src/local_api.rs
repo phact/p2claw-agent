@@ -2847,6 +2847,7 @@ mod tests {
     /// resolves it, and this box's local API on `sock`.
     struct ProxyRig {
         api: Arc<LocalApi>,
+        remote_routes: RouteTable,
         sock: std::path::PathBuf,
         remote_shares: Shares,
         caller_z32: String,
@@ -2879,7 +2880,7 @@ mod tests {
                 .unwrap();
             let remote_shares = Shares::load_or_empty(remote_dir.path().join("shares.json"));
             let remote_forwarder = p2claw_agent::forwarder::Forwarder::new_with_shares(
-                remote_routes,
+                remote_routes.clone(),
                 PARENT.into(),
                 None,
                 None,
@@ -3009,6 +3010,7 @@ mod tests {
 
             Self {
                 api,
+                remote_routes,
                 sock,
                 remote_shares,
                 caller_z32,
@@ -3307,6 +3309,39 @@ mod tests {
         let text = http_over_tcp(&v4, &post).await;
         assert!(text.starts_with("HTTP/1.1 200"), "{text}");
         assert!(text.contains("pq=/in"), "{text}");
+
+        rig.shutdown().await;
+    }
+
+    /// A public app on another box answers by name too, as it does
+    /// through `/v1/proxy`: no share is needed, and the caller is not
+    /// attributed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_name_reaches_a_public_app_without_a_share() {
+        let (upstream_port, hits) = echo_upstream().await;
+        let rig = ProxyRig::new(format!("http://127.0.0.1:{upstream_port}")).await;
+        rig.remote_routes
+            .upsert(RouteRecord {
+                name: "site".into(),
+                upstream: format!("http://127.0.0.1:{upstream_port}"),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (port, _sd) = local_names_port(&rig.api).await;
+
+        let text = http_over_tcp(
+            &format!("127.0.0.1:{port}"),
+            &format!(
+                "GET /p HTTP/1.1\r\nHost: site-{REMOTE_ALIAS}.localhost:{port}\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        assert!(text.contains("pq=/p"), "{text}");
+        assert!(!text.contains("hdr:x-p2claw-peer"), "{text}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         rig.shutdown().await;
     }
